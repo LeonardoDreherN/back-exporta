@@ -608,27 +608,39 @@ async function gerarInvoiceComercial({ cotacao, cliente, desconto = null }) {
     const yValTot = yTotBase + 8;
     txt(String(totalPacotes), X0 + 8, yValTot, { size: 6.5 });
     txt(numero(somaUnidades), X0 + 50, yValTot, { size: 6.5 });
-    txt(somaPesoLiquido ? `${numero(somaPesoLiquido)} KG` : '', X0 + 92, yValTot, { size: 6.5 });
 
     /*
-     * Peso bruto: a celula existia no formulario e nunca era preenchida, e
-     * bruto em branco ao lado de um liquido preenchido e das primeiras coisas
-     * que a alfandega questiona.
+     * Pesos do rodape.
      *
-     * Quando cada volume tem peso proprio (`pesoKg` do multi-volume manual),
-     * esse numero JA e produto + embalagem: soma direto. Sem ele, o bruto e o
-     * liquido dos itens mais a tara das caixas vazias (`peso` do cadastro).
+     * `pesoKg` e o peso com que o volume foi cotado — produto + embalagem — e
+     * `peso` e a tara da caixa vazia do cadastro. Com os dois, bruto e liquido
+     * saem de numeros reais:
      *
-     * Sem peso de item NENHUM o campo fica VAZIO, pela mesma razao que
-     * pesoLiquidoItem documenta: a tara sozinha declararia uma caixa de 50 g
-     * com mercadoria dentro. Campo vazio a alfandega pergunta; peso errado ela
-     * autua.
+     *   bruto   = soma dos pesoKg
+     *   liquido = bruto - tara, quando os itens nao trazem peso proprio
+     *
+     * O liquido derivado entra so no TOTAL. A coluna por item continua vazia
+     * de proposito: repartir o peso entre as linhas seria estimativa, e o
+     * formulario pede peso, nao rateio.
+     *
+     * Sem `pesoKg` e sem peso de item, os dois campos ficam VAZIOS pela razao
+     * que pesoLiquidoItem documenta: a tara sozinha declararia uma caixa de
+     * 50 g com mercadoria dentro. Campo vazio a alfandega pergunta; peso
+     * errado ela autua.
      */
     const somaPesoVolumes = caixas.reduce((acc, c) => acc + (Number(c?.pesoKg) || 0), 0);
     const somaTara = caixas.reduce((acc, c) => acc + (Number(c?.peso) || 0), 0);
+
     const pesoBruto = somaPesoVolumes > 0
         ? somaPesoVolumes
         : (somaPesoLiquido > 0 ? somaPesoLiquido + somaTara : 0);
+
+    const liquidoDerivado = somaPesoVolumes > 0 ? somaPesoVolumes - somaTara : 0;
+    const pesoLiquido = somaPesoLiquido > 0
+        ? somaPesoLiquido
+        : (liquidoDerivado > 0 ? liquidoDerivado : 0);
+
+    txt(pesoLiquido ? `${numero(pesoLiquido)} KG` : '', X0 + 92, yValTot, { size: 6.5 });
     txt(pesoBruto ? `${numero(pesoBruto)} KG` : '', X0 + 176, yValTot, { size: 6.5 });
 
     // ---------------- coluna de valores ----------------
