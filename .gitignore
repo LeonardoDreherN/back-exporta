@@ -4,3 +4,5 @@
 .env
 node_modules
 /scripts/
+# Invoices geradas pelo scripts/testar-invoice-local.js: dado real de cliente.
+invoice-cotacao-*.pdf

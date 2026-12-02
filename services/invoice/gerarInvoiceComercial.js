@@ -92,6 +92,23 @@ function valorUnitario(item) {
 }
 
 /*
+ * Pais de fabricacao do item, impresso em "Country/Terr. of MFR".
+ *
+ * Le o ajuste manual do admin (`countryOfOrigin`) e, na falta dele, o
+ * `pais_origem` que vem do cadastro de produto por SKU — este caminho existia
+ * no dado e era ignorado aqui, entao todo pedido importado saia como BR.
+ *
+ * O fallback NAO usa mais o endereco do exportador: o pais do cliente nao diz
+ * onde a mercadoria foi fabricada, e para cliente estrangeiro imprimia uma
+ * origem sem relacao com o produto.
+ */
+function origemItem(item) {
+    return texto(item?.countryOfOrigin)
+        || texto(item?.pais_origem)
+        || 'BR';
+}
+
+/*
  * Peso liquido do item.
  *
  * O peso unitario do produto costuma vir vazio no cadastro. Sem ele o campo
@@ -510,6 +527,8 @@ async function gerarInvoiceComercial({ cotacao, cliente, desconto = null }) {
         });
     });
 
+    const totalPacotes = caixas.length || 1;
+
     let yLinha = yCabBase - 9;
     let somaValor = 0;
     let somaUnidades = 0;
@@ -526,13 +545,20 @@ async function gerarInvoiceComercial({ cotacao, cliente, desconto = null }) {
         somaPesoLiquido += peso;
 
         const celulas = [
-            '',
+            /*
+             * "No. of Packages" por linha. O total vai na PRIMEIRA linha e as
+             * demais ficam vazias, para a soma das linhas fechar com "Total
+             * Pkgs" no rodape. Repetir o total em cada linha somaria pacotes
+             * que nao existem; deixar tudo vazio e campo obrigatorio em branco,
+             * que a alfandega pergunta.
+             */
+            i === 0 ? String(totalPacotes) : '',
             numero(qty),
             peso ? numero(peso) : '',
             'PCS',
             null, // descricao desenhada a parte: ocupa varias linhas
             texto(item?.hscode || item?.hsCode),
-            texto(item?.countryOfOrigin) || texto(cliente?.enderecoPais) || 'BR',
+            origemItem(item),
             numero(unit, 6),
             numero(total),
         ];
@@ -580,9 +606,30 @@ async function gerarInvoiceComercial({ cotacao, cliente, desconto = null }) {
 
     // Os valores ficam na metade de baixo da faixa, abaixo dos dois rotulos.
     const yValTot = yTotBase + 8;
-    txt(String(caixas.length || 1), X0 + 8, yValTot, { size: 6.5 });
+    txt(String(totalPacotes), X0 + 8, yValTot, { size: 6.5 });
     txt(numero(somaUnidades), X0 + 50, yValTot, { size: 6.5 });
     txt(somaPesoLiquido ? `${numero(somaPesoLiquido)} KG` : '', X0 + 92, yValTot, { size: 6.5 });
+
+    /*
+     * Peso bruto: a celula existia no formulario e nunca era preenchida, e
+     * bruto em branco ao lado de um liquido preenchido e das primeiras coisas
+     * que a alfandega questiona.
+     *
+     * Quando cada volume tem peso proprio (`pesoKg` do multi-volume manual),
+     * esse numero JA e produto + embalagem: soma direto. Sem ele, o bruto e o
+     * liquido dos itens mais a tara das caixas vazias (`peso` do cadastro).
+     *
+     * Sem peso de item NENHUM o campo fica VAZIO, pela mesma razao que
+     * pesoLiquidoItem documenta: a tara sozinha declararia uma caixa de 50 g
+     * com mercadoria dentro. Campo vazio a alfandega pergunta; peso errado ela
+     * autua.
+     */
+    const somaPesoVolumes = caixas.reduce((acc, c) => acc + (Number(c?.pesoKg) || 0), 0);
+    const somaTara = caixas.reduce((acc, c) => acc + (Number(c?.peso) || 0), 0);
+    const pesoBruto = somaPesoVolumes > 0
+        ? somaPesoVolumes
+        : (somaPesoLiquido > 0 ? somaPesoLiquido + somaTara : 0);
+    txt(pesoBruto ? `${numero(pesoBruto)} KG` : '', X0 + 176, yValTot, { size: 6.5 });
 
     // ---------------- coluna de valores ----------------
 
