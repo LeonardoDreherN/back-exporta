@@ -146,7 +146,9 @@ async function quoteRates({ shipper, recipient, packages, commodities, currency 
                 },
                 commodities: (commodities || []).map((c) => ({
                     description: c.description || 'Item',
-                    countryOfManufacture: 'BR',
+                    // Estava fixo em BR, o que so vale para exportacao. Na
+                    // importacao a origem e outra, e o chamador manda qual.
+                    countryOfManufacture: c.countryOfManufacture || 'BR',
                     quantity: Number(c.quantity || 1),
                     quantityUnits: c.quantityUnits || 'PCS',
                     ...(c.harmonizedCode ? { harmonizedCode: String(c.harmonizedCode) } : {}),

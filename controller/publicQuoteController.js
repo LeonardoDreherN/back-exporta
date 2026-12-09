@@ -19,6 +19,16 @@ const SHIPPER = {
     countryCode: 'BR',
 };
 
+// Destinatario no Brasil quando a cotacao e de IMPORTACAO. Mesmo endereco do
+// SHIPPER: ja e o endereco da Intrex, e o pacote importado entra por aqui.
+const DEST_BRASIL = {
+    code: 'BR',
+    postalCode: SHIPPER.postalCode,
+    state: SHIPPER.state,
+    city: SHIPPER.city,
+    address: SHIPPER.address,
+};
+
 const DEST_MAP = {
     // Americas
     'estados unidos':        { code: 'US', postalCode: '10001',   state: 'NY',  city: 'New York' },
@@ -143,6 +153,26 @@ function resolveDestino(destino) {
 
     // nome em português (com ou sem acento)
     return DEST_MAP[normKey(raw)] || null;
+}
+
+// Vira um shipper/recipient da FedEx a partir de uma linha do DEST_MAP (ou do
+// DEST_BRASIL). Usado pelo sentido de importacao, que monta as duas pontas.
+function parteFedex(info, { companyName, phoneNumber } = {}) {
+    const uf = estadoFedex(info.state);
+    return {
+        contact: {
+            companyName: companyName || 'Destinatario',
+            ...(phoneNumber ? { phoneNumber } : {}),
+        },
+        address: {
+            streetLines: [info.address || info.city],
+            city: info.city,
+            ...(uf ? { stateOrProvinceCode: uf } : {}),
+            ...(info.postalCode ? { postalCode: info.postalCode } : {}),
+            countryCode: info.code,
+            residential: false,
+        },
+    };
 }
 
 function pesoTaxavel(pesoKg, compCm, largCm, altCm) {
@@ -374,11 +404,28 @@ async function publicLead(req, res) {
     }
 }
 
+/*
+ * Sentido da cotacao. 'importacao' inverte as pontas: o pais informado passa a
+ * ser a ORIGEM e o Brasil o destino.
+ *
+ * So a FedEx cota importacao. A conta UPS daqui recusa qualquer origem que nao
+ * seja Santo Amaro da Imperatriz (erro 111217, "service unavailable between the
+ * selected locations"), entao chamar a UPS no sentido de entrada so gastaria
+ * cota para devolver erro.
+ */
+function ehImportacao(modo) {
+    return normKey(modo) === 'importacao';
+}
+
 async function publicQuote(req, res) {
-    const { comprimento, largura, altura, peso, destino } = req.body || {};
+    const { comprimento, largura, altura, peso, destino, modo } = req.body || {};
+    const importacao = ehImportacao(modo);
 
     if (!peso || !destino) {
-        return res.status(400).json({ ok: false, error: 'peso e destino são obrigatórios' });
+        return res.status(400).json({
+            ok: false,
+            error: importacao ? 'peso e país de origem são obrigatórios' : 'peso e destino são obrigatórios',
+        });
     }
 
     const pesoNum = Number(String(peso).replace(',', '.'));
@@ -386,10 +433,20 @@ async function publicQuote(req, res) {
         return res.status(400).json({ ok: false, error: 'peso inválido' });
     }
 
-    const destInfo = resolveDestino(destino);
-    if (!destInfo) {
-        return res.status(400).json({ ok: false, error: `Destino não reconhecido: ${destino}` });
+    // Nos dois sentidos o pais que vem no corpo e o pais de fora; o que muda e
+    // ele ser o destino (exportacao) ou a origem (importacao).
+    const paisFora = resolveDestino(destino);
+    if (!paisFora) {
+        return res.status(400).json({
+            ok: false,
+            error: importacao ? `Origem não reconhecida: ${destino}` : `Destino não reconhecido: ${destino}`,
+        });
     }
+    const destInfo = paisFora;
+
+    // Pais que recebe o pacote: define a taxa de desembaraco, que so existe
+    // nos EUA. Na importacao o destino e o Brasil, logo nao ha taxa.
+    const paisQueRecebe = importacao ? DEST_BRASIL.code : paisFora.code;
 
     const compNum = Number(comprimento) || 20;
     const largNum = Number(largura)    || 15;
@@ -441,31 +498,35 @@ async function publicQuote(req, res) {
         },
     };
 
-    const fedexShipper = {
-        contact: { companyName: SHIPPER.name, phoneNumber: SHIPPER.phone },
-        address: {
-            streetLines: [SHIPPER.address],
-            city: SHIPPER.city,
-            stateOrProvinceCode: SHIPPER.state,
-            postalCode: SHIPPER.postalCode,
-            countryCode: SHIPPER.countryCode,
-        },
-    };
+    const fedexShipper = importacao
+        ? parteFedex(paisFora, { companyName: 'Remetente' })
+        : {
+            contact: { companyName: SHIPPER.name, phoneNumber: SHIPPER.phone },
+            address: {
+                streetLines: [SHIPPER.address],
+                city: SHIPPER.city,
+                stateOrProvinceCode: SHIPPER.state,
+                postalCode: SHIPPER.postalCode,
+                countryCode: SHIPPER.countryCode,
+            },
+        };
 
-    const fedexRecipient = {
-        contact: { companyName: 'Destinatario' },
-        address: {
-            streetLines: [destInfo.city],
-            city: destInfo.city,
-            ...(estadoFedex(destInfo.state) ? { stateOrProvinceCode: estadoFedex(destInfo.state) } : {}),
-            ...(destInfo.postalCode ? { postalCode:          destInfo.postalCode  } : {}),
-            countryCode: destInfo.code,
-            residential: false,
-        },
-    };
+    const fedexRecipient = importacao
+        ? parteFedex(DEST_BRASIL, { companyName: SHIPPER.name, phoneNumber: SHIPPER.phone })
+        : {
+            contact: { companyName: 'Destinatario' },
+            address: {
+                streetLines: [destInfo.city],
+                city: destInfo.city,
+                ...(estadoFedex(destInfo.state) ? { stateOrProvinceCode: estadoFedex(destInfo.state) } : {}),
+                ...(destInfo.postalCode ? { postalCode:          destInfo.postalCode  } : {}),
+                countryCode: destInfo.code,
+                residential: false,
+            },
+        };
 
     const [upsResult, fedexResult] = await Promise.allSettled([
-        cotarUps(upsPayload),
+        importacao ? Promise.reject(new Error('UPS não cota importação')) : cotarUps(upsPayload),
         fedexRates({
             shipper: fedexShipper,
             recipient: fedexRecipient,
@@ -477,7 +538,7 @@ async function publicQuote(req, res) {
                 weight: { units: 'KG', value: taxavel },
                 unitPrice:    { amount: 50, currency: 'USD' },
                 customsValue: { amount: 50, currency: 'USD' },
-                countryOfManufacture: 'BR',
+                countryOfManufacture: importacao ? paisFora.code : 'BR',
             }],
             currency: 'USD',
         }),
@@ -486,8 +547,12 @@ async function publicQuote(req, res) {
     const options = [];
     const errors  = {};
 
-    if (upsResult.status === 'fulfilled') {
-        options.push(buildOption('UPS', upsResult.value, destInfo.code));
+    if (importacao) {
+        // A UPS nem foi chamada: nao e indisponibilidade, e o sentido que ela
+        // nao atende nesta conta. Fora de `errors` para o front nao mostrar
+        // falha de transportadora que ninguem consultou.
+    } else if (upsResult.status === 'fulfilled') {
+        options.push(buildOption('UPS', upsResult.value, paisQueRecebe));
     } else {
         console.error('[PUBLIC QUOTE][UPS]', upsResult.reason?.message);
         errors.ups = upsResult.reason?.message || 'UPS indisponível';
@@ -495,7 +560,7 @@ async function publicQuote(req, res) {
 
     if (fedexResult.status === 'fulfilled') {
         const rates = extractFedexRates(fedexResult.value);
-        if (rates) options.push(buildOption('FedEx', rates, destInfo.code));
+        if (rates) options.push(buildOption('FedEx', rates, paisQueRecebe));
     } else {
         console.error('[PUBLIC QUOTE][FEDEX]', fedexResult.reason?.message);
         errors.fedex = fedexResult.reason?.message || 'FedEx indisponível';
@@ -520,8 +585,15 @@ async function publicQuote(req, res) {
     // autoriza contar a conversao no Meta sem inventar cadastro que nao existe.
     const leadSalvo = await registrarLead(req, { cotou: true, melhor: options[0] });
 
+    /*
+     * `modo` volta na resposta de proposito: e como o front confirma que quem
+     * respondeu entende o sentido pedido. Versao antiga desta rota ignora o
+     * campo e cota exportacao calada, e sem o eco o simulador mostraria tarifa
+     * de saida do Brasil rotulada como importacao.
+     */
     return res.json({
         ok: true,
+        modo: importacao ? 'importacao' : 'exportacao',
         options,
         lead_salvo: leadSalvo,
         ...(Object.keys(errors).length ? { errors } : {}),
