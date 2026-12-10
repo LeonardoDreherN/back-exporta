@@ -4,6 +4,28 @@ const router = express.Router();
 const db = require('../models');
 const { importPedidosInternal } = require('../controller/PedidoImportController');
 const { logSync } = require('../services/syncLog');
+const { verificarHmacNuvemshop } = require('../middleware/nuvemshopSecurity');
+
+// todo webhook desta rota precisa vir assinado pela Nuvemshop
+router.use(verificarHmacNuvemshop);
+
+// POST /nuvemshop/webhooks/app-uninstalled
+// Evento "app/uninstalled": o token deixa de valer na hora. Apaga o token (o
+// checkout para de cotar para esta loja) mas mantém o vínculo com a conta, para
+// a reinstalação voltar a funcionar sem novo login. O store/redact, que chega
+// depois, apaga o vínculo também.
+router.post('/app-uninstalled', async (req, res) => {
+    try {
+        const storeId = String(req.body?.store_id || '');
+        if (storeId) {
+            await db.NuvemshopShop.destroy({ where: { storeId } });
+            console.log('[NS UNINSTALLED] token removido', storeId);
+        }
+    } catch (e) {
+        console.error('[NS UNINSTALLED] erro:', e);
+    }
+    return res.status(200).json({ ok: true });
+});
 
 const API_BASE = 'https://api.nuvemshop.com.br/v1';
 const USER_AGENT = 'Intrex (contato@exportadigital.com)';
@@ -33,8 +55,10 @@ router.post('/orders-create', async (req, res) => {
             raw: true,
         });
         if (!info?.id_cliente) {
-            console.error('[NS ORDER WEBHOOK] cliente não vinculado à loja', storeId);
-            return res.status(404).send('cliente nao vinculado');
+            // loja instalada mas ainda sem conta Intrex: responde 200 para a Nuvemshop
+            // não ficar reenviando (nem desativar o webhook por falhas seguidas)
+            console.warn('[NS ORDER WEBHOOK] loja ainda sem conta vinculada, pedido ignorado', storeId, orderId);
+            return res.status(200).send('ignorado: loja sem conta vinculada');
         }
 
         const shopRow = await db.NuvemshopShop.findOne({

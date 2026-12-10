@@ -139,7 +139,7 @@ app.use(cors({
   origin: true,
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'x-csrf-token', 'x-api-key'],
+  allowedHeaders: ['Content-Type', 'Authorization', 'x-csrf-token', 'x-api-key', 'x-nexo-token'],
   exposedHeaders: ['Authorization', 'Content-Disposition'],
 }));
 
@@ -148,7 +148,13 @@ const shopifyCompliance = require('./routes/shopifyCompliance');
 // IMPORTANTE: compliance webhook precisa entrar ANTES do express.json
 app.use('/shopify/webhooks', shopifyCompliance);
 
-app.use(express.json({ limit: '30mb' }));
+app.use(express.json({
+  limit: '30mb',
+  // webhooks da Nuvemshop: guarda o corpo bruto para conferir a assinatura HMAC
+  verify: (req, _res, buf) => {
+    if (req.originalUrl && req.originalUrl.startsWith('/nuvemshop/webhooks')) req.rawBody = buf;
+  },
+}));
 app.use(express.urlencoded({ extended: true, limit: '30mb' }));
 app.use(cookieParser());
 app.use(compression({ threshold: 0 }));

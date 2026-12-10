@@ -17,6 +17,8 @@ const upsRating = require('../services/ups/rating');
 const normUps = require('../utils/normalize/upsRate');
 const { quoteRates } = require('../services/fedex/ratingFedex');
 const { aplicarRegrasFrete } = require('../utils/regrasFrete');
+const { configurarLoja, garantirCarrier } = require('../services/nuvemshop/setup');
+const { verificarHmacNuvemshop, verificarSessaoNexo } = require('../middleware/nuvemshopSecurity');
 
 const router = express.Router();
 
@@ -111,68 +113,6 @@ function buildNsCommodities(items = [], currency = 'USD', { includeFree = false 
     });
 }
 
-async function registrarCarrierOptions(storeId, accessToken, carrierId) {
-    const options = [
-        { code: 'UPS_01', name: 'UPS Express (1-3 dias úteis)' },
-        { code: 'UPS_07', name: 'UPS Express (2-4 dias úteis)' },
-        { code: 'UPS_08', name: 'UPS Expedited (4-7 dias úteis)' },
-        { code: 'UPS_65', name: 'UPS Saver (2-4 dias úteis)' },
-        { code: 'FEDEX_INTERNATIONAL_PRIORITY', name: 'FedEx Express (2-4 dias úteis)' },
-        { code: 'FEDEX_INTERNATIONAL_ECONOMY', name: 'FedEx Economy (4-7 dias úteis)' },
-        { code: 'FEDEX_FEDEX_INTERNATIONAL_CONNECT_PLUS', name: 'FedEx Connect+ (3-7 dias úteis)' },
-    ];
-    const results = [];
-    for (const opt of options) {
-        const url = `${API_BASE}/${storeId}/shipping_carriers/${carrierId}/options`;
-        const resp = await fetch(url, {
-            method: 'POST',
-            headers: {
-                'Authentication': `bearer ${accessToken}`,
-                'User-Agent': USER_AGENT,
-                'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({ ...opt, additional_days: 0, additional_cost: 0, allow_free_shipping: false }),
-        });
-        const body = await resp.json().catch(() => ({}));
-        results.push({ code: opt.code, status: resp.status, body });
-    }
-    return results;
-}
-
-async function registrarWebhookNuvemshop(storeId, accessToken, appUrl, event, path) {
-    const url = `${API_BASE}/${storeId}/webhooks`;
-    const resp = await fetch(url, {
-        method: 'POST',
-        headers: {
-            'Authentication': `bearer ${accessToken}`,
-            'User-Agent': USER_AGENT,
-            'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ event, url: `${appUrl}${path}` }),
-    });
-    const body = await resp.json().catch(() => ({}));
-    return { status: resp.status, body };
-}
-
-async function registrarCarrierNuvemshop(storeId, accessToken, appUrl, path = '/nuvemshop/carrier') {
-    const url = `${API_BASE}/${storeId}/shipping_carriers`;
-    const resp = await fetch(url, {
-        method: 'POST',
-        headers: {
-            'Authentication': `bearer ${accessToken}`,
-            'User-Agent': USER_AGENT,
-            'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-            name: 'Intrex Shipping',
-            callback_url: `${appUrl}${path}`,
-            types: 'ship',
-        }),
-    });
-    const body = await resp.json().catch(() => ({}));
-    return { status: resp.status, body };
-}
-
 const APP_ID = process.env.NUVEMSHOP_APP_ID || '';
 const CLIENT_SECRET = process.env.NUVEMSHOP_CLIENT_SECRET || '';
 const APP_URL = (process.env.NUVEMSHOP_APP_URL || process.env.SHOPIFY_APP_URL || '').replace(/\/$/, '');
@@ -237,7 +177,14 @@ router.get('/callback', async (req, res) => {
 
         if (!code) return res.status(400).send('Parâmetro ausente: code');
 
-        if (state && req.cookies?.ns_state && req.cookies.ns_state !== state) {
+        // Fluxo iniciado pelo painel Intrex (/nuvemshop/auth) deixa o cookie ns_state:
+        // nesse caso o state é obrigatório e precisa bater. Instalação iniciada pela
+        // Nuvemshop não passa por /auth, então não há cookie nem state.
+        const stateCookie = req.cookies?.ns_state;
+        const stateValido = !!stateCookie && String(state || '') === stateCookie;
+        if (stateCookie && !stateValido) {
+            res.clearCookie('ns_state', { path: '/nuvemshop' });
+            res.clearCookie('ns_bind_cliente_id', { path: '/nuvemshop' });
             return res.status(401).send('State inválido');
         }
         res.clearCookie('ns_state', { path: '/nuvemshop' });
@@ -255,10 +202,9 @@ router.get('/callback', async (req, res) => {
 
         const tokenBody = await tokenResp.json().catch(() => ({}));
 
-        console.log('[NS CALLBACK] tokenBody:', tokenBody);
-
+        // nunca logar o corpo: ele traz o access_token da loja
         if (!tokenResp.ok || !tokenBody?.access_token) {
-            console.error('[NS CALLBACK] Falha ao obter token:', tokenResp.status, tokenBody);
+            console.error('[NS CALLBACK] Falha ao obter token:', tokenResp.status, tokenBody?.error || tokenBody?.error_description || '');
             return res.status(502).send('Falha ao obter token da Nuvemshop');
         }
 
@@ -271,34 +217,34 @@ router.get('/callback', async (req, res) => {
             scope: tokenBody.scope || null,
         });
 
-        const bindClienteId = req.cookies?.ns_bind_cliente_id;
+        // Vínculo loja ↔ conta Intrex
+        // 1) conexão iniciada pelo painel (cookie de bind, só vale com state válido)
+        const bindClienteId = stateValido ? req.cookies?.ns_bind_cliente_id : null;
+        res.clearCookie('ns_bind_cliente_id', { path: '/nuvemshop' });
+        let vinculada = false;
         if (bindClienteId) {
             await db.InfoNuvemshop.upsert({ id_cliente: bindClienteId, storeId });
-            res.clearCookie('ns_bind_cliente_id', { path: '/nuvemshop' });
+            vinculada = true;
+        } else {
+            // 2) reinstalação de uma loja que já tinha conta vinculada
+            const existente = await db.InfoNuvemshop.findOne({ where: { storeId }, attributes: ['id_cliente'], raw: true });
+            vinculada = !!existente?.id_cliente;
         }
 
-        // Registra carrier + options automaticamente após OAuth
-        try {
-            const { status: cs, body: cb } = await registrarCarrierNuvemshop(storeId, tokenBody.access_token, APP_URL, '/nuvemshop/frete');
-            console.log('[NS CARRIER REGISTER]', cs, cb);
-            if (cs === 201 && cb?.id) {
-                const optResults = await registrarCarrierOptions(storeId, tokenBody.access_token, cb.id);
-                console.log('[NS CARRIER OPTIONS]', optResults);
-            }
-        } catch (e) {
-            console.error('[NS CARRIER REGISTER ERROR]', e.message);
-        }
+        // Transportadora, opções e webhooks — idempotente, não duplica em reconexão
+        const setup = await configurarLoja(storeId, tokenBody.access_token, APP_URL);
+        console.log('[NS SETUP]', storeId, JSON.stringify(setup));
 
-        // Assina o webhook de pedido criado, pra poder importar o pedido e depois
-        // empurrar atualização de status de entrega de volta pra Nuvemshop
-        try {
-            const wh = await registrarWebhookNuvemshop(storeId, tokenBody.access_token, APP_URL, 'order/created', '/nuvemshop/webhooks/orders-create');
-            console.log('[NS WEBHOOK REGISTER]', wh.status, wh.body);
-        } catch (e) {
-            console.error('[NS WEBHOOK REGISTER ERROR]', e.message);
+        // 3) instalação iniciada pela Nuvemshop sem conta vinculada: manda um token
+        // assinado (1 h) para o front vincular depois do cadastro/login. Vai no
+        // fragmento (#), que não é enviado a servidores nem aparece em Referer.
+        const destino = new URL(`${FRONT_URL}/nuvemshop-conectado`);
+        destino.searchParams.set('store_id', storeId);
+        if (!vinculada) {
+            const linkToken = jwt.sign({ purpose: 'ns_link', storeId }, process.env.JWT_SECRET, { expiresIn: '1h' });
+            destino.hash = `vincular=${encodeURIComponent(linkToken)}`;
         }
-
-        return res.redirect(`${FRONT_URL}/nuvemshop-conectado?store_id=${storeId}`);
+        return res.redirect(destino.toString());
     } catch (e) {
         console.error('[NS CALLBACK] erro:', e);
         return res.status(500).send('Erro no OAuth Nuvemshop');
@@ -340,17 +286,48 @@ router.get('/produtos', autenticarUsuario, vincularCliente, verProdutosLojaNuvem
 // Dados agregados (loja + status do carrier) para a tela de pós-instalação
 router.get('/resumo', autenticarUsuario, vincularCliente, getResumoNuvemshop);
 
+// POST /nuvemshop/vincular { link_token }
+// Depois de instalar pela Nuvemshop sem estar logado, o front guarda o link_token
+// do callback e chama aqui assim que o lojista cria a conta ou faz login.
+router.post('/vincular', autenticarUsuario, async (req, res) => {
+    try {
+        const clienteId = req.clienteId ?? req.usuario?.clienteId;
+        if (!clienteId) return res.status(403).json({ erro: 'Cliente não identificado' });
+
+        let payload;
+        try {
+            payload = jwt.verify(String(req.body?.link_token || ''), process.env.JWT_SECRET);
+        } catch {
+            return res.status(400).json({ erro: 'Link de vínculo inválido ou expirado. Abra o app pela Nuvemshop novamente.' });
+        }
+        if (payload?.purpose !== 'ns_link' || !payload.storeId) {
+            return res.status(400).json({ erro: 'Link de vínculo inválido' });
+        }
+
+        const storeId = String(payload.storeId);
+        const shopRow = await db.NuvemshopShop.findOne({ where: { storeId }, attributes: ['storeId'], raw: true });
+        if (!shopRow) return res.status(404).json({ erro: 'Loja não instalada. Instale o app pela Nuvemshop novamente.' });
+
+        await db.InfoNuvemshop.upsert({ id_cliente: clienteId, storeId });
+        return res.json({ ok: true, storeId });
+    } catch (e) {
+        console.error('[NS /vincular] erro:', e);
+        return res.status(500).json({ erro: 'Falha ao vincular a loja' });
+    }
+});
+
 // GET /nuvemshop/resumo-embed?store_id=...
-// Igual, mas resolve pela store_id (usado pela tela embutida no admin da Nuvemshop,
-// que não tem sessão de cliente — a autenticidade vem do handshake Nexo no frontend)
-router.get('/resumo-embed', getResumoEmbedNuvemshop);
+// Igual, mas resolve pela loja da sessão Nexo (tela embutida no admin da Nuvemshop,
+// sem sessão de cliente). O store_id vem do token assinado, não da query.
+router.get('/resumo-embed', verificarSessaoNexo, getResumoEmbedNuvemshop);
 
 // Regras de frete (grátis / % / valor fixo por transportadora) — CRUD por store_id,
-// usado pelo painel embutido no admin da Nuvemshop (sem sessão de cliente)
-router.get('/regras-frete', listarRegrasFrete);
-router.post('/regras-frete', criarRegraFrete);
-router.put('/regras-frete/:id', atualizarRegraFrete);
-router.delete('/regras-frete/:id', excluirRegraFrete);
+// usado pelo painel embutido no admin da Nuvemshop. Exige a sessão Nexo: antes
+// qualquer pessoa com um store_id conseguia mudar as regras de outra loja.
+router.get('/regras-frete', verificarSessaoNexo, listarRegrasFrete);
+router.post('/regras-frete', verificarSessaoNexo, criarRegraFrete);
+router.put('/regras-frete/:id', verificarSessaoNexo, atualizarRegraFrete);
+router.delete('/regras-frete/:id', verificarSessaoNexo, excluirRegraFrete);
 
 // Cota UPS + FedEx pra um conjunto de items (já filtrados ou não pelo chamador) e
 // devolve o array de rates no formato que a Nuvemshop espera. Extraído do handleCarrier
@@ -534,6 +511,13 @@ async function handleCarrier(req, res) {
 
         if (!destination) return res.status(200).json({ rates: [] });
 
+        // Loja desinstalada (token apagado pelo app/uninstalled): não cota. Evita
+        // mostrar a Intrex no checkout se a transportadora sobrar na loja.
+        if (store_id) {
+            const ativa = await db.NuvemshopShop.findOne({ where: { storeId: String(store_id) }, attributes: ['storeId'], raw: true });
+            if (!ativa) return res.status(200).json({ rates: [] });
+        }
+
         // Multi-CD: a Nuvemshop já manda o endereço de origem real em cada chamada (e
         // dispara uma chamada por CD quando o pedido tem produtos de locais diferentes)
         // — só cai no endereço fixo da Intrex se por algum motivo o campo não vier.
@@ -683,13 +667,9 @@ router.post('/registrar-carrier', autenticarUsuario, vincularCliente, async (req
         });
         if (!shopRow?.accessToken) return res.status(404).json({ erro: 'Token não encontrado. Reconecte a loja.' });
 
-        const { status, body } = await registrarCarrierNuvemshop(infoRow.storeId, shopRow.accessToken, APP_URL, '/nuvemshop/frete');
-        let options = [];
-        if (status === 201 && body?.id) {
-            options = await registrarCarrierOptions(infoRow.storeId, shopRow.accessToken, body.id);
-            console.log('[NS CARRIER OPTIONS]', options);
-        }
-        return res.status(status < 500 ? 200 : 502).json({ status, body, options });
+        // idempotente: reaproveita a transportadora se já existir e só cria opções faltantes
+        const result = await garantirCarrier(String(infoRow.storeId), shopRow.accessToken, APP_URL);
+        return res.status(result.error ? 502 : 200).json(result);
     } catch (e) {
         console.error('[NS REGISTRAR CARRIER]', e);
         return res.status(500).json({ erro: 'Erro ao registrar carrier', detalhes: e.message });
@@ -697,26 +677,24 @@ router.post('/registrar-carrier', autenticarUsuario, vincularCliente, async (req
 });
 
 // POST /nuvemshop/registrar-options
-// Registra options em um carrier já existente
+// Completa as options da transportadora Intrex (mesma rotina idempotente)
 router.post('/registrar-options', autenticarUsuario, vincularCliente, async (req, res) => {
     try {
-        const { carrierId } = req.body;
-        if (!carrierId) return res.status(400).json({ erro: 'carrierId obrigatório' });
         const clienteId = req.clienteId ?? req.usuario?.clienteId;
         const infoRow = await db.InfoNuvemshop.findOne({ where: { id_cliente: clienteId }, attributes: ['storeId'], raw: true });
         if (!infoRow) return res.status(404).json({ erro: 'Loja não conectada' });
         const shopRow = await db.NuvemshopShop.findOne({ where: { storeId: String(infoRow.storeId) }, attributes: ['accessToken'], raw: true });
         if (!shopRow?.accessToken) return res.status(404).json({ erro: 'Token não encontrado' });
-        const results = await registrarCarrierOptions(infoRow.storeId, shopRow.accessToken, carrierId);
-        return res.json({ results });
+        const result = await garantirCarrier(String(infoRow.storeId), shopRow.accessToken, APP_URL);
+        return res.status(result.error ? 502 : 200).json(result);
     } catch (e) {
         return res.status(500).json({ erro: e.message });
     }
 });
 
-// LGPD — obrigatório pela Nuvemshop
-// Também é o sinal mais confiável de desinstalação: apaga o token salvo e o vínculo com o cliente.
-router.post('/webhooks/store-redact', async (req, res) => {
+// LGPD — obrigatório pela Nuvemshop. Todos verificam a assinatura HMAC.
+// store/redact chega depois da desinstalação: apaga token e vínculo com o cliente.
+router.post('/webhooks/store-redact', verificarHmacNuvemshop, async (req, res) => {
     console.log('[NS LGPD] store-redact:', req.body);
     try {
         const storeId = String(req.body?.store_id || '');
@@ -730,12 +708,12 @@ router.post('/webhooks/store-redact', async (req, res) => {
     res.status(200).json({ ok: true });
 });
 
-router.post('/webhooks/customers-redact', (req, res) => {
+router.post('/webhooks/customers-redact', verificarHmacNuvemshop, (req, res) => {
     console.log('[NS LGPD] customers-redact:', req.body);
     res.status(200).json({ ok: true });
 });
 
-router.post('/webhooks/customers-data-request', (req, res) => {
+router.post('/webhooks/customers-data-request', verificarHmacNuvemshop, (req, res) => {
     console.log('[NS LGPD] customers-data-request:', req.body);
     res.status(200).json({ ok: true });
 });

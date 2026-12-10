@@ -105,4 +105,4 @@ async function pushTrackingEventNuvemshop({ clienteId, pedidoRef, statusNorm, tr
     }
 }
 
-module.exports = { pushTrackingEventNuvemshop, STATUS_MAP };
+module.exports = { pushTrackingEventNuvemshop, STATUS_MAP, API_BASE, USER_AGENT };
