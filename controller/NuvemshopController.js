@@ -147,7 +147,8 @@ async function buildResumoPorStoreId(storeId, token) {
     const warnings = [];
 
     const [storeResult, carriersResult] = await Promise.allSettled([
-        fetchJsonComTimeout(`${API_BASE}/${storeId}`, token),
+        // dados da loja ficam em /{store_id}/store; a raiz /{store_id} responde 404
+        fetchJsonComTimeout(`${API_BASE}/${storeId}/store`, token),
         fetchJsonComTimeout(`${API_BASE}/${storeId}/shipping_carriers`, token),
     ]);
 
