@@ -18,7 +18,7 @@ const { calcularPeloRegime } = require('../regimeImportacao/calculoDireto');
 const { cotacoesParaUsd } = require('../../utils/cotacoes');
 const { obterClassificacao, aplicarClassificacao } = require('../impostosIA/classificacao');
 const db = require('../../models');
-const { resolveDestino, listarDestinos } = require('../../utils/destinosPadrao');
+const { resolveDestino, listarDestinos, normKey } = require('../../utils/destinosPadrao');
 
 // Origens que as contas UPS/FedEx da Intrex conseguem cotar. A UPS recusa
 // cotacao saindo de Florianopolis 88036003 (erro 111217 em todos os servicos);
@@ -37,6 +37,40 @@ const ORIGENS = {
         postalCode: '88140570',
     },
 };
+
+/*
+ * Ponta brasileira quando o sentido e de IMPORTACAO: o mesmo endereco da
+ * Intrex que serve de origem na exportacao, so que agora recebendo. O Brasil
+ * nao esta em destinosPadrao (aquela tabela e so de pais estrangeiro), entao
+ * o destino de entrada vem daqui.
+ */
+const DESTINO_BRASIL = {
+    code: 'BR',
+    nomePt: 'Brasil',
+    city: ORIGENS.BR.city,
+    state: ORIGENS.BR.state,
+    postalCode: ORIGENS.BR.postalCode,
+};
+
+/*
+ * Transforma um pais da tabela de destinos em origem de cotacao.
+ *
+ * Na importacao o remetente e no exterior e a Intrex nao tem endereco la: usa
+ * a cidade/CEP de referencia do pais, que e exatamente o que a tabela guarda
+ * para a transportadora conseguir cotar sem endereco real.
+ */
+function origemEstrangeira(pais) {
+    return {
+        code: pais.code,
+        nome: pais.nomePt,
+        name: 'Remetente',
+        phone: '',
+        address: pais.city,
+        city: pais.city,
+        state: pais.state,
+        postalCode: pais.postalCode,
+    };
+}
 
 // SLA estimado em dias uteis (a FedEx nem sempre devolve transit time no rate).
 const SLA_FEDEX_ICP = 7;
@@ -83,12 +117,22 @@ class SimulacaoInputError extends Error {
     }
 }
 
+/**
+ * Origens que o simulador aceita.
+ *
+ * Brasil primeiro (exportacao, o caso comum) e depois todo pais da tabela de
+ * destinos, que agora tambem serve de origem: a FedEx cota importacao, entao a
+ * tela precisa deixar inverter o sentido. A UPS nao entra nesse sentido — ver
+ * o comentario em `simular`.
+ */
 function listarOrigens() {
-    return Object.values(ORIGENS).map((o) => ({
+    const brasil = Object.values(ORIGENS).map((o) => ({
         code: o.code,
         nome: o.nome,
         cidade: o.city,
     }));
+
+    return [...brasil, ...listarDestinos()];
 }
 
 /**
@@ -341,12 +385,21 @@ function extractFedexRates(fedexResp) {
 function montarEnderecosFedex({ origem, destino }) {
     return {
         shipper: {
-            contact: { companyName: origem.name, phoneNumber: origem.phone },
+            contact: {
+                companyName: origem.name,
+                // Origem no exterior (importacao) nao tem telefone nosso.
+                // Mandar a chave vazia e pior que nao mandar: a FedEx valida o
+                // formato do que recebe.
+                ...(origem.phone ? { phoneNumber: origem.phone } : {}),
+            },
             address: {
                 streetLines: [origem.address],
                 city: origem.city,
-                stateOrProvinceCode: estadoFedex(origem.state),
-                postalCode: origem.postalCode,
+                // Mesma regra do recipient: so vai quando vira sigla de duas
+                // letras. Pais de origem sem estado (Portugal, Franca) mandava
+                // a chave como undefined.
+                ...(estadoFedex(origem.state) ? { stateOrProvinceCode: estadoFedex(origem.state) } : {}),
+                ...(origem.postalCode ? { postalCode: origem.postalCode } : {}),
                 countryCode: origem.code,
             },
         },
@@ -557,11 +610,23 @@ async function simular(entrada = {}) {
         ncm,
     } = entrada;
 
-    const origem = ORIGENS[String(origemInput || 'BR').trim().toUpperCase()];
+    /*
+     * Sentido do envio. Origem do cadastro (hoje so BR) = exportacao; qualquer
+     * pais da tabela de destinos como origem = importacao, e ai a ponta de
+     * chegada e sempre o Brasil.
+     */
+    let origem = ORIGENS[String(origemInput || 'BR').trim().toUpperCase()];
+    let importacao = false;
+
     if (!origem) {
-        throw new SimulacaoInputError(
-            `Origem nao suportada: ${origemInput}. Origens disponiveis: ${Object.keys(ORIGENS).join(', ')}`
-        );
+        const paisDeFora = resolveDestino(origemInput);
+        if (!paisDeFora) {
+            throw new SimulacaoInputError(
+                `Origem nao suportada: ${origemInput || '(vazio)'}`
+            );
+        }
+        origem = origemEstrangeira(paisDeFora);
+        importacao = true;
     }
 
     // Antes de resolver: senao um destino igual a origem cai em "destino nao
@@ -570,9 +635,25 @@ async function simular(entrada = {}) {
         throw new SimulacaoInputError('Origem e destino nao podem ser o mesmo pais');
     }
 
-    const destino = resolveDestino(destinoInput);
-    if (!destino) {
-        throw new SimulacaoInputError(`Destino nao reconhecido: ${destinoInput || '(vazio)'}`);
+    let destino;
+    if (importacao) {
+        /*
+         * Importacao entra pelo endereco da Intrex. O destino informado so e
+         * conferido para a tela nao pedir uma rota que nao existe aqui
+         * (US -> FR, por exemplo) e receber calada uma cotacao US -> BR.
+         */
+        const destinoPedido = String(destinoInput || 'BR').trim().toUpperCase();
+        if (destinoPedido !== 'BR' && normKey(destinoInput) !== 'brasil') {
+            throw new SimulacaoInputError(
+                'Importacao so e cotada com entrada no Brasil. Escolha Brasil como destino.'
+            );
+        }
+        destino = DESTINO_BRASIL;
+    } else {
+        destino = resolveDestino(destinoInput);
+        if (!destino) {
+            throw new SimulacaoInputError(`Destino nao reconhecido: ${destinoInput || '(vazio)'}`);
+        }
     }
 
     const valor = num(valorDeclarado);
@@ -605,8 +686,16 @@ async function simular(entrada = {}) {
         ...(ncm ? { harmonizedCode: String(ncm).replace(/\D/g, '') } : {}),
     }];
 
+    /*
+     * So a FedEx cota importacao. A conta UPS daqui recusa qualquer origem que
+     * nao seja Santo Amaro da Imperatriz (erro 111217, "service unavailable
+     * between the selected locations"), entao chamar a UPS no sentido de
+     * entrada so gastaria requisicao para voltar erro.
+     */
     const [upsResult, fedexResult, impostoResult] = await Promise.allSettled([
-        cotarUps(montarPayloadUps({ origem, destino, volumes })),
+        importacao
+            ? Promise.reject(new Error('UPS nao cota importacao nesta conta'))
+            : cotarUps(montarPayloadUps({ origem, destino, volumes })),
         fedexRates({ shipper, recipient, packages: packagesFedex, commodities, currency: moeda }),
         estimarImpostosSimulacao({ destino: destino.code, valor, moeda, descricao, ncm }),
     ]);
@@ -626,6 +715,11 @@ async function simular(entrada = {}) {
             surcharges: r.surcharges,
             prazo_dias: r.slaDays,
         });
+    } else if (importacao) {
+        // A UPS nem chegou a ser consultada: nao e indisponibilidade, e o
+        // sentido que esta conta nao atende. Dizer "indisponivel no momento"
+        // faria parecer falha passageira e convidaria a tentar de novo.
+        avisos.push('Importacao e cotada so pela FedEx: a conta UPS nao atende esse sentido.');
     } else {
         console.error('[SIMULACAO][UPS]', upsResult.reason?.message);
         avisos.push('UPS indisponivel para esta rota no momento.');
@@ -757,6 +851,9 @@ async function simular(entrada = {}) {
         entrada: {
             origem: { code: origem.code, nome: origem.nome, cidade: origem.city },
             destino: { code: destino.code, nome: destino.nomePt, cidade: destino.city },
+            // Quem le o resultado precisa saber o sentido: na importacao a
+            // comparacao tem uma transportadora so e o imposto e outro.
+            sentido: importacao ? 'importacao' : 'exportacao',
             caixas,
             volumes: volumes.length,
             peso_real_kg: pesos.real,
