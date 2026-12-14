@@ -49,17 +49,35 @@ async function meuConfig(req, res) {
             attributes: [
                 'id', 'impostoCheckoutAtivo', 'impostoCheckoutAtivadoEm',
                 'impostoPctVisivel', 'faturamentoFatorPadrao',
+                'publicApiKey',
             ],
         });
         if (!cliente) return res.status(404).json({ ok: false, error: 'Cliente não encontrado.' });
 
-        const [lojas, skusCadastrados] = await Promise.all([
+        /*
+         * Por onde o checkout deste cliente chega ate aqui. Sao tres, e no
+         * comeco so a Shopify era considerada — quem vende por Nuvemshop ou
+         * por plataforma propria nem via a tela.
+         */
+        const [lojasShopify, lojasNuvemshop, skusCadastrados] = await Promise.all([
             db.InfoShopify.findAll({
                 where: { id_cliente: clienteId },
                 attributes: ['shopDomain'],
             }),
+            db.InfoNuvemshop.findAll({
+                where: { id_cliente: clienteId },
+                attributes: ['storeId'],
+            }),
             db.FaturamentoSku.count({ where: { cliente_id: clienteId, ativo: true } }),
         ]);
+
+        const canais = {
+            shopify: lojasShopify.map((l) => l.shopDomain),
+            nuvemshop: lojasNuvemshop.map((l) => String(l.storeId)),
+            // A API propria nao tem "loja": o canal existe quando a conta tem
+            // chave emitida. A chave em si nao volta para a tela.
+            api: !!cliente.publicApiKey,
+        };
 
         const fator = Number(cliente.faturamentoFatorPadrao);
         const temFator = Number.isFinite(fator) && fator > 0;
@@ -81,8 +99,12 @@ async function meuConfig(req, res) {
                 // lado. É o aviso mais importante desta tela.
                 baseNoPrecoDeVenda: !skusCadastrados && !temFator,
             },
-            lojas: lojas.map((l) => l.shopDomain),
-            pronto: lojas.length > 0,
+            canais,
+            // Mantido para a tela antiga, que so conhecia Shopify.
+            lojas: canais.shopify,
+            pronto: canais.shopify.length > 0
+                || canais.nuvemshop.length > 0
+                || canais.api,
         });
     } catch (err) {
         console.error('[IMPOSTO CHECKOUT][CLIENTE] meuConfig:', err);
@@ -144,16 +166,21 @@ async function salvarMeuConfig(req, res) {
         if (req.body?.ativo !== undefined) {
             const ativo = req.body.ativo === true;
 
-            // Ligar sem loja vinculada não faz nada: o cálculo é disparado
-            // pelo callback da Shopify, que só existe com loja conectada.
-            // Melhor recusar com o motivo do que aceitar e não funcionar.
+            // Ligar sem nenhum canal nao faz nada: o calculo e disparado por
+            // um callback de checkout, e sem loja conectada nem chave de API
+            // esse callback nunca chega. Melhor recusar com o motivo do que
+            // aceitar e nao funcionar.
             if (ativo) {
-                const lojas = await db.InfoShopify.count({ where: { id_cliente: clienteId } });
-                if (!lojas) {
+                const [qtdShopify, qtdNuvemshop] = await Promise.all([
+                    db.InfoShopify.count({ where: { id_cliente: clienteId } }),
+                    db.InfoNuvemshop.count({ where: { id_cliente: clienteId } }),
+                ]);
+                const temApi = !!cliente.publicApiKey;
+                if (!qtdShopify && !qtdNuvemshop && !temApi) {
                     return res.status(409).json({
                         ok: false,
-                        error: 'Conecte uma loja Shopify antes de ligar o cálculo de imposto no checkout.',
-                        motivo: 'sem_loja_vinculada',
+                        error: 'Conecte uma loja (Shopify ou Nuvemshop) ou peça sua chave de API antes de ligar o cálculo de imposto no checkout.',
+                        motivo: 'sem_canal_de_checkout',
                     });
                 }
             }
@@ -237,18 +264,6 @@ async function previaDoCheckout(req, res) {
             return res.status(400).json({ ok: false, error: 'Informe ao menos um item.' });
         }
 
-        const loja = await db.InfoShopify.findOne({
-            where: { id_cliente: clienteId },
-            attributes: ['shopDomain'],
-        });
-        if (!loja) {
-            return res.status(409).json({
-                ok: false,
-                error: 'Nenhuma loja Shopify conectada a esta conta.',
-                motivo: 'sem_loja_vinculada',
-            });
-        }
-
         /*
          * O serviço recebe os itens no formato do callback da Shopify, em que
          * `price` vem em CENTAVOS e é unitário. Converter aqui, e não lá,
@@ -262,8 +277,13 @@ async function previaDoCheckout(req, res) {
             requires_shipping: true,
         }));
 
+        /*
+         * A previa roda pelo clienteId, nao por loja: a conta pode nao ter
+         * loja nenhuma conectada (plataforma propria) e ainda assim precisar
+         * ver quanto o imposto daria antes de ligar a chave.
+         */
         const resultado = await impostoVisivelDoCheckout({
-            shopDomain: loja.shopDomain,
+            clienteId,
             items,
             paisDestino: pais,
             freteUsd: Number(req.body?.freteUsd) || 0,
@@ -272,7 +292,6 @@ async function previaDoCheckout(req, res) {
 
         return res.json({
             ok: true,
-            loja: loja.shopDomain,
             visivelUsd: r2(resultado.visivelUsd),
             motivo: resultado.motivo,
             detalhe: resultado.detalhe || null,

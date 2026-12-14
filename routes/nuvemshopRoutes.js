@@ -17,6 +17,8 @@ const upsRating = require('../services/ups/rating');
 const normUps = require('../utils/normalize/upsRate');
 const { quoteRates } = require('../services/fedex/ratingFedex');
 const { aplicarRegrasFrete } = require('../utils/regrasFrete');
+const { valorConversao } = require('../utils/dolar');
+const { impostoVisivelDoCheckout } = require('../services/faturamentoDeclarado/checkoutImposto');
 const { configurarLoja, garantirCarrier } = require('../services/nuvemshop/setup');
 const { verificarHmacNuvemshop, verificarSessaoNexo } = require('../middleware/nuvemshopSecurity');
 
@@ -111,6 +113,38 @@ function buildNsCommodities(items = [], currency = 'USD', { includeFree = false 
             countryOfManufacture: 'BR',
         };
     });
+}
+
+/*
+ * Em que unidade a Nuvemshop manda `item.price`.
+ *
+ * A documentação dela mostra decimal ("12.00"), mas buildNsCommodities acima
+ * divide por 100 desde que foi copiado do carrier da Shopify, onde centavos é
+ * o formato certo. As duas leituras diferem por 100x, e o imposto sai do valor
+ * dos itens — errar aqui é cobrar 100x a mais ou a menos do comprador.
+ *
+ * Em vez de apostar, a unidade é deduzida de `total_price`, que o próprio
+ * callback manda e que as regras de frete já tratam como reais. As duas
+ * hipóteses ficam a 100x uma da outra, então a comparação é folgada de
+ * propósito; sem convergência devolve null, e quem chamou não calcula imposto
+ * nenhum. Não cobrar é recuperável; cobrar 100x não é.
+ *
+ * @returns {1|100|null} por quanto dividir `item.price` para ter a moeda cheia
+ */
+function escalaDoPrecoNuvemshop(items = [], totalPrice) {
+    const soma = items.reduce(
+        (acc, i) => acc + (Number(i?.price) || 0) * (Number(i?.quantity) || 1),
+        0,
+    );
+    const total = Number(totalPrice);
+    if (!(soma > 0) || !(total > 0)) return null;
+
+    const erroDecimal = Math.abs(soma - total) / total;
+    const erroCentavos = Math.abs(soma / 100 - total) / total;
+
+    if (erroDecimal < erroCentavos && erroDecimal <= 0.5) return 1;
+    if (erroCentavos < erroDecimal && erroCentavos <= 0.5) return 100;
+    return null;
 }
 
 const APP_ID = process.env.NUVEMSHOP_APP_ID || '';
@@ -577,6 +611,89 @@ async function handleCarrier(req, res) {
             } catch (e) {
                 console.error('[NS CARRIER] erro ao aplicar regras de frete:', e.message);
                 // segue com os rates sem desconto — checkout não pode quebrar por causa disso
+            }
+
+            /*
+             * Imposto do destino embutido no frete (DDP), igual ao checkout da
+             * Shopify: o comprador paga uma linha só e não é surpreendido pela
+             * transportadora na entrega. Depende da conta ter ligado o cálculo
+             * no painel — a configuração é a mesma para as duas plataformas.
+             *
+             * Vem DEPOIS das regras de frete de propósito: desconto de frete é
+             * desconto de frete, não abate imposto.
+             */
+            try {
+                const paisDestino = String(destination?.country || '').trim().toUpperCase();
+                const escala = escalaDoPrecoNuvemshop(items, total_price);
+
+                if (!/^[A-Z]{2}$/.test(paisDestino)) {
+                    // sem país não há alíquota: segue só com frete
+                } else if (!escala) {
+                    console.warn(
+                        '[NS CARRIER][IMPOSTO] unidade de item.price indefinida, imposto não calculado.',
+                        'total_price:', total_price,
+                        'itens:', items.map((i) => ({ price: i?.price, quantity: i?.quantity })),
+                    );
+                } else {
+                    // O serviço recebe no formato do callback da Shopify:
+                    // `price` unitário e em centavos.
+                    const itemsParaImposto = items
+                        .filter((i) => !i?.free_shipping)
+                        .map((i) => {
+                            const qty = Math.max(1, Number(i?.quantity || 1) || 1);
+                            const linha = (Number(i?.price) || 0) / escala;
+                            return {
+                                sku: i?.sku ? String(i.sku) : null,
+                                price: Math.round((linha / qty) * 100),
+                                quantity: qty,
+                                requires_shipping: true,
+                            };
+                        });
+
+                    if (itemsParaImposto.length) {
+                        // A loja cota em BRL e o cálculo é em USD; sem câmbio
+                        // não dá para somar os dois, então não soma.
+                        const usdBrl = Number(await valorConversao());
+                        const moedaBrl = String(currency || 'BRL').toUpperCase() === 'BRL';
+
+                        if (!(usdBrl > 0)) {
+                            console.warn('[NS CARRIER][IMPOSTO] sem câmbio USD/BRL, imposto não embutido.');
+                        } else {
+                            const freteBrl = rates.reduce(
+                                (min, r) => (min === null ? Number(r.price) : Math.min(min, Number(r.price))),
+                                null,
+                            );
+
+                            const r = await impostoVisivelDoCheckout({
+                                storeId: store_id,
+                                items: itemsParaImposto,
+                                paisDestino,
+                                freteUsd: moedaBrl ? (Number(freteBrl) || 0) / usdBrl : Number(freteBrl) || 0,
+                            });
+
+                            const impostoUsd = Number(r?.visivelUsd) || 0;
+                            if (impostoUsd > 0) {
+                                const acrescimo = moedaBrl ? impostoUsd * usdBrl : impostoUsd;
+                                rates = rates.map((rate) => ({
+                                    ...rate,
+                                    price: Number((Number(rate.price) + acrescimo).toFixed(2)),
+                                    ...(rate.price_merchant !== undefined
+                                        ? { price_merchant: Number((Number(rate.price_merchant) + acrescimo).toFixed(2)) }
+                                        : {}),
+                                }));
+                                console.log(
+                                    '[NS CARRIER][IMPOSTO] embutido:',
+                                    { paisDestino, escala, impostoUsd, acrescimo: Number(acrescimo.toFixed(2)) },
+                                );
+                            } else if (r?.motivo && r.motivo !== 'imposto_desligado_na_loja') {
+                                console.log('[NS CARRIER][IMPOSTO] não aplicado:', r.motivo);
+                            }
+                        }
+                    }
+                }
+            } catch (e) {
+                console.error('[NS CARRIER][IMPOSTO] falhou, seguindo só com frete:', e.message);
+                // Imposto não derruba checkout: pior que não embutir é não cotar.
             }
         }
 

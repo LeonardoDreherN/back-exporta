@@ -2,6 +2,7 @@ const { quote: upsQuote } = require('../services/ups/rating');
 const { quoteRates: fedexRates } = require('../services/fedex/ratingFedex');
 const { estimarImpostoPublico, ImpostoPublicoInputError } = require('../services/impostosPublicos');
 const { desembaracoUsd } = require('../services/taxasTransportadora');
+const { impostoVisivelDoCheckout } = require('../services/faturamentoDeclarado/checkoutImposto');
 const { estadoFedex } = require('../utils/fedexEstado');
 const db = require('../models');
 
@@ -583,6 +584,51 @@ async function publicQuote(req, res) {
     // ordena do mais barato ao mais caro
     options.sort((a, b) => a.price - b.price);
 
+    /*
+     * Imposto para quem vende por plataforma propria.
+     *
+     * So acontece com os dois lados presentes: a chamada veio com chave DO
+     * CLIENTE (senao nao da para saber de quem e a configuracao) e o corpo
+     * trouxe os itens com preco (senao nao ha base para calcular). Chave
+     * global e chamada sem itens seguem respondendo exatamente como antes —
+     * e o caso do simulador da landing.
+     *
+     * Fica FORA de `price`, igual a `desembaraco_usd`: integracao que ja
+     * soma price continua somando o mesmo numero, e quem quer o total DDP
+     * soma os tres campos.
+     */
+    let impostoUsd = null;
+    let impostoMotivo = null;
+    const itensImposto = Array.isArray(req.body?.itens) ? req.body.itens : [];
+
+    if (req.clienteId && itensImposto.length) {
+        try {
+            const items = itensImposto.map((i) => ({
+                sku: i?.sku ? String(i.sku) : null,
+                // O servico recebe no formato do callback da Shopify, em que
+                // `price` e unitario e vem em CENTAVOS.
+                price: Math.round((Number(i?.precoUnitarioUsd) || 0) * 100),
+                quantity: Math.max(1, Number(i?.quantidade || 1) || 1),
+                requires_shipping: true,
+            }));
+
+            const r = await impostoVisivelDoCheckout({
+                clienteId: req.clienteId,
+                items,
+                paisDestino: paisQueRecebe,
+                freteUsd: options[0].price,
+            });
+
+            impostoUsd = Number(r?.visivelUsd) || 0;
+            impostoMotivo = r?.motivo || null;
+        } catch (e) {
+            // Imposto nao derruba cotacao de frete: o comprador ainda precisa
+            // ver o preco do envio.
+            console.error('[PUBLIC QUOTE][IMPOSTO]', e.message);
+            impostoMotivo = 'falha_no_calculo';
+        }
+    }
+
     // `lead_salvo` diz ao front se o cadastro ja entrou nesta chamada: e o que
     // autoriza contar a conversao no Meta sem inventar cadastro que nao existe.
     const leadSalvo = await registrarLead(req, { cotou: true, melhor: options[0] });
@@ -598,6 +644,8 @@ async function publicQuote(req, res) {
         modo: importacao ? 'importacao' : 'exportacao',
         options,
         lead_salvo: leadSalvo,
+        ...(impostoUsd !== null ? { imposto_usd: impostoUsd } : {}),
+        ...(impostoMotivo ? { imposto_motivo: impostoMotivo } : {}),
         ...(Object.keys(errors).length ? { errors } : {}),
     });
 }

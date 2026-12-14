@@ -41,8 +41,45 @@ function itensDoCallback(items = []) {
 }
 
 /**
+ * Descobre de quem e a loja que esta chamando. Cada plataforma identifica o
+ * cliente de um jeito, e o calculo e por CLIENTE — nao por plataforma.
+ *
+ *   clienteId .. direto (API propria e a previa do painel)
+ *   shopDomain . Shopify, via InfoShopify
+ *   storeId .... Nuvemshop, via InfoNuvemshop
+ *
+ * Antes so existia o caminho da Shopify, e por isso o imposto no checkout
+ * simplesmente nao alcancava quem vende por Nuvemshop ou por plataforma
+ * propria.
+ *
+ * @returns {Promise<{ clienteId:number|null, motivo?:string, detalhe?:object }>}
+ */
+async function resolverCliente({ clienteId, shopDomain, storeId }) {
+    const direto = Number(clienteId);
+    if (Number.isInteger(direto) && direto > 0) return { clienteId: direto };
+
+    const loja = String(shopDomain || '').trim().toLowerCase();
+    if (loja) {
+        const info = await db.InfoShopify.findOne({ where: { shopDomain: loja } });
+        if (!info) return { clienteId: null, motivo: 'loja_nao_vinculada', detalhe: { loja } };
+        return { clienteId: info.id_cliente };
+    }
+
+    const nuvem = String(storeId || '').trim();
+    if (nuvem) {
+        const info = await db.InfoNuvemshop.findOne({ where: { storeId: nuvem } });
+        if (!info) return { clienteId: null, motivo: 'loja_nao_vinculada', detalhe: { storeId: nuvem } };
+        return { clienteId: info.id_cliente };
+    }
+
+    return { clienteId: null, motivo: 'sem_identificacao_da_loja' };
+}
+
+/**
  * @param {object} args
- * @param {string} args.shopDomain  loja que chamou o callback
+ * @param {string} [args.shopDomain]  loja Shopify que chamou o callback
+ * @param {string|number} [args.storeId] loja Nuvemshop
+ * @param {number} [args.clienteId]   cliente direto (API propria, previa)
  * @param {object[]} args.items     rate.items como a Shopify manda
  * @param {string} args.paisDestino ISO-2
  * @param {number} args.freteUsd
@@ -52,20 +89,29 @@ function itensDoCallback(items = []) {
  *        ligado/desligado e a decisao do lojista e o callback tem que respeitar.
  * @returns {Promise<{ visivelUsd:number, motivo:string, detalhe?:object }>}
  */
-async function impostoVisivelDoCheckout({ shopDomain, items, paisDestino, freteUsd = 0, previa = false }) {
+async function impostoVisivelDoCheckout({
+    shopDomain,
+    storeId,
+    clienteId: clienteIdDireto,
+    items,
+    paisDestino,
+    freteUsd = 0,
+    previa = false,
+}) {
     const nada = (motivo, detalhe) => ({ visivelUsd: 0, motivo, ...(detalhe ? { detalhe } : {}) });
 
     try {
         const pais = String(paisDestino || '').trim().toUpperCase();
         if (!pais) return nada('sem_pais_destino');
 
-        const loja = String(shopDomain || '').trim().toLowerCase();
-        if (!loja) return nada('sem_shop_domain');
+        const quem = await resolverCliente({
+            clienteId: clienteIdDireto,
+            shopDomain,
+            storeId,
+        });
+        if (!quem.clienteId) return nada(quem.motivo, quem.detalhe);
 
-        const info = await db.InfoShopify.findOne({ where: { shopDomain: loja } });
-        if (!info) return nada('loja_nao_vinculada', { loja });
-
-        const clienteId = info.id_cliente;
+        const clienteId = quem.clienteId;
 
         // As tres leituras nao dependem uma da outra: vao juntas para nao
         // somar latencia dentro do limite da Shopify.
