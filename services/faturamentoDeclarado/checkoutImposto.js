@@ -46,9 +46,13 @@ function itensDoCallback(items = []) {
  * @param {object[]} args.items     rate.items como a Shopify manda
  * @param {string} args.paisDestino ISO-2
  * @param {number} args.freteUsd
+ * @param {boolean} [args.previa] Calcula mesmo com o imposto DESLIGADO na loja.
+ *        So para a tela de configuracao do cliente, que precisa mostrar quanto
+ *        seria cobrado ANTES de ele ligar. Nunca usar no callback da Shopify:
+ *        ligado/desligado e a decisao do lojista e o callback tem que respeitar.
  * @returns {Promise<{ visivelUsd:number, motivo:string, detalhe?:object }>}
  */
-async function impostoVisivelDoCheckout({ shopDomain, items, paisDestino, freteUsd = 0 }) {
+async function impostoVisivelDoCheckout({ shopDomain, items, paisDestino, freteUsd = 0, previa = false }) {
     const nada = (motivo, detalhe) => ({ visivelUsd: 0, motivo, ...(detalhe ? { detalhe } : {}) });
 
     try {
@@ -93,7 +97,7 @@ async function impostoVisivelDoCheckout({ shopDomain, items, paisDestino, freteU
          * sem valor faturado declara o proprio preco de venda e entra com a
          * mesma % visivel (ver mais abaixo).
          */
-        if (!cliente.impostoCheckoutAtivo) {
+        if (!cliente.impostoCheckoutAtivo && !previa) {
             return nada('imposto_desligado_na_loja', { clienteId });
         }
 
@@ -209,6 +213,10 @@ async function impostoVisivelDoCheckout({ shopDomain, items, paisDestino, freteU
                 // Marca que a aliquota nao veio do NCM do produto. Quem ler
                 // o log precisa saber que este numero e aproximado.
                 aliquotaEstimada: estimativaEntrou,
+                // Prévia pedida com o cálculo desligado na loja: o comprador
+                // ainda NÃO vê este valor. Sem esta marca a tela diria que
+                // está cobrando algo que não está.
+                ...(previa && !cliente.impostoCheckoutAtivo ? { previaComCalculoDesligado: true } : {}),
                 ...(estimativaEntrou
                     ? { aliquotaNcmUsadaPct: aliquotaUsada, medidasEstimadas }
                     : {}),

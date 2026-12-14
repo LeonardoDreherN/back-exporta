@@ -191,6 +191,9 @@ app.use('/api/relatorio', autenticarUsuario, vincularCliente, require('./routes/
 app.use('/api/rate', require('./routes/rateMulti.js'));
 app.use('/api/simulacao', autenticarUsuario, vincularCliente, require('./routes/simulacaoRoutes.js'));
 app.use('/api/limite', autenticarUsuario, vincularCliente, require('./routes/limiteClienteRoutes.js'));
+// O cliente configurando o imposto do checkout da propria loja. Mesma regra
+// das demais: o cliente vem do token, por isso vincularCliente.
+app.use('/api/imposto-checkout', autenticarUsuario, vincularCliente, require('./routes/impostoCheckoutClienteRoutes.js'));
 app.use('/__fedex', autenticarUsuario, require('./routes/debugFedex.js'));
 
 // Admin (staff interno da Intrex) — autenticação e API própria
