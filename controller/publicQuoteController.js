@@ -444,8 +444,10 @@ async function publicQuote(req, res) {
     }
     const destInfo = paisFora;
 
-    // Pais que recebe o pacote: define a taxa de desembaraco, que so existe
-    // nos EUA. Na importacao o destino e o Brasil, logo nao ha taxa.
+    // Pais que recebe o pacote. A taxa de desembaraco voltou a valer em todo
+    // destino em 2026-12-10, entao este pais nao muda mais o valor dela — na
+    // importacao a taxa tambem e cobrada. Segue sendo calculado porque e o
+    // destino de verdade do pacote e outros trechos usam.
     const paisQueRecebe = importacao ? DEST_BRASIL.code : paisFora.code;
 
     const compNum = Number(comprimento) || 20;

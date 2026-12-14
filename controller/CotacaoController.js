@@ -1510,7 +1510,7 @@ function montarWhereCotacoes(cliente_id, query, { incluirStatus = true } = {}) {
  * Existe porque a listagem e paginada: somar ou contar no front daria o
  * numero da pagina aberta, nao o do filtro inteiro. Agrupa por carrier
  * tambem porque o desembaraco e um valor fixo por transportadora, que nao
- * esta gravado na linha — vem de `desembaracoUsd`.
+ * esta gravado na linha — vem de `desembaracoUsd`, e vale em todo destino.
  */
 async function resumoCotacoes(req, res) {
     try {
@@ -1530,10 +1530,6 @@ async function resumoCotacoes(req, res) {
                 'carrier',
                 [fn('COUNT', col('id')), 'qtd'],
                 [fn('SUM', col('preco_final')), 'frete_usd'],
-                // O desembaraço só existe nos EUA, e este agrupamento não tem o
-                // país. Contar aqui as linhas americanas evita agrupar também
-                // por destino, o que mudaria o formato do relatório.
-                [fn('SUM', literal(`CASE WHEN "pais_dest" = 'US' THEN 1 ELSE 0 END`)), 'qtd_us'],
             ],
             group: ['status_norm', 'carrier'],
             raw: true,
@@ -1549,9 +1545,11 @@ async function resumoCotacoes(req, res) {
 
             total += qtd;
             porStatus[status] = (porStatus[status] || 0) + qtd;
+            // Desembaraco vale para todo destino desde 2026-12-10: conta uma
+            // taxa por remessa do grupo, nao so pelas que vao para os EUA.
             freteDesembaracoUsd +=
                 (Number(linha.frete_usd) || 0)
-                + (Number(linha.qtd_us) || 0) * desembaracoUsd(linha.carrier, 'US');
+                + qtd * desembaracoUsd(linha.carrier);
         }
 
         return res.json({
