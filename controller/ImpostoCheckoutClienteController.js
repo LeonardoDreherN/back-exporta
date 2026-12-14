@@ -11,10 +11,16 @@
 //   quanto do imposto aparece ......... pode. É decisão de vitrine: mostrar
 //                                       tudo na linha de imposto ou embutir
 //                                       parte no preço do produto.
-//   valor faturado por SKU ............ NÃO. É a base declarada na invoice,
-//   fator padrão de faturamento ....... NÃO. e quem responde pelo que vai
-//                                       declarado à alfândega é a Intrex.
-//                                       Segue em /api/admin/faturamento.
+//   valor de custo por SKU ............ pode. É o valor pelo qual ELE vende ao
+//                                       IOR, e sem isso o imposto sai sobre o
+//                                       preço de vitrine, que superestima.
+//   fator padrão de faturamento ....... pode. É o mesmo valor de custo, dito
+//                                       como fração da vitrine, para quem tem
+//                                       SKU demais para cadastrar um a um.
+//
+// O valor de custo NÃO é um parâmetro para "baixar imposto": é o preço de uma
+// transação real com o IOR, e é ele que a invoice declara. Quem assina a
+// invoice responde pelo número — está dito na tela e vale repetir aqui.
 //
 // Toda rota daqui trabalha com `req.clienteId`, vindo do token. O id NUNCA vem
 // da URL nem do corpo: senão um cliente autenticado mudaria a configuração do
@@ -22,6 +28,7 @@
 
 const db = require('../models');
 const { impostoVisivelDoCheckout } = require('../services/faturamentoDeclarado/checkoutImposto');
+const { lerPlanilha } = require('../services/faturamentoDeclarado/importador');
 
 const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 
@@ -111,6 +118,29 @@ async function salvarMeuConfig(req, res) {
             patch.impostoPctVisivel = Math.round(pct);
         }
 
+        if (req.body?.fatorPadrao !== undefined) {
+            const bruto = req.body.fatorPadrao;
+
+            if (bruto === null || bruto === '') {
+                patch.faturamentoFatorPadrao = null;
+            } else {
+                const f = Number(bruto);
+                /*
+                 * Fração da vitrine: 0,28 = fatura a 28% do preço de venda.
+                 * Acima de 1 seria declarar MAIS que o preço de venda, o que
+                 * não é o caso de uso e quase sempre é erro de digitação (28
+                 * no lugar de 0,28). Mesma régua do admin.
+                 */
+                if (!Number.isFinite(f) || f <= 0 || f > 1) {
+                    return res.status(400).json({
+                        ok: false,
+                        error: 'O fator tem que estar entre 0 e 1 (0,28 = faturar a 28% do preço de venda).',
+                    });
+                }
+                patch.faturamentoFatorPadrao = f;
+            }
+        }
+
         if (req.body?.ativo !== undefined) {
             const ativo = req.body.ativo === true;
 
@@ -139,6 +169,7 @@ async function salvarMeuConfig(req, res) {
         const antes = {
             ativo: cliente.impostoCheckoutAtivo,
             pctVisivel: cliente.impostoPctVisivel,
+            fatorPadrao: cliente.faturamentoFatorPadrao,
         };
 
         await cliente.update(patch);
@@ -155,6 +186,7 @@ async function salvarMeuConfig(req, res) {
             depois: {
                 ativo: patch.impostoCheckoutAtivo,
                 pctVisivel: patch.impostoPctVisivel,
+                fatorPadrao: patch.faturamentoFatorPadrao,
             },
         });
 
@@ -167,6 +199,9 @@ async function salvarMeuConfig(req, res) {
                 pctVisivel: patch.impostoPctVisivel !== undefined
                     ? patch.impostoPctVisivel
                     : Number(cliente.impostoPctVisivel),
+                fatorPadrao: patch.faturamentoFatorPadrao !== undefined
+                    ? patch.faturamentoFatorPadrao
+                    : (Number(cliente.faturamentoFatorPadrao) || null),
             },
         });
     } catch (err) {
@@ -248,4 +283,240 @@ async function previaDoCheckout(req, res) {
     }
 }
 
-module.exports = { meuConfig, salvarMeuConfig, previaDoCheckout };
+/* ---------- Valor de custo por SKU ---------- */
+
+/** Mesma normalizacao do admin: a mesma loja escreve "bolsa-01" e "BOLSA-01". */
+const normSku = (v) => String(v || '').trim().toUpperCase();
+
+/** GET /api/imposto-checkout/meu/skus */
+async function listarMeusSkus(req, res) {
+    try {
+        const clienteId = Number(req.clienteId);
+        if (!clienteId) return res.status(401).json({ ok: false, error: 'Cliente não autenticado.' });
+
+        const linhas = await db.FaturamentoSku.findAll({
+            where: { cliente_id: clienteId },
+            attributes: ['id', 'sku', 'descricao', 'valor_faturado_usd', 'ativo'],
+            order: [['sku', 'ASC']],
+        });
+
+        return res.json({
+            ok: true,
+            skus: linhas.map((l) => ({
+                id: l.id,
+                sku: l.sku,
+                descricao: l.descricao,
+                valorFaturadoUsd: Number(l.valor_faturado_usd),
+                ativo: l.ativo === true,
+            })),
+        });
+    } catch (err) {
+        console.error('[IMPOSTO CHECKOUT][CLIENTE] listarMeusSkus:', err);
+        return res.status(500).json({ ok: false, error: 'Falha ao carregar os valores de custo.' });
+    }
+}
+
+/**
+ * PUT /api/imposto-checkout/meu/skus
+ * body: { sku, valorFaturadoUsd, descricao? }
+ *
+ * Um SKU por vez, com upsert. A tabela tem UNIQUE em (cliente_id, sku), entao
+ * recadastrar o mesmo SKU corrige o valor em vez de criar linha duplicada.
+ */
+async function salvarMeuSku(req, res) {
+    try {
+        const clienteId = Number(req.clienteId);
+        if (!clienteId) return res.status(401).json({ ok: false, error: 'Cliente não autenticado.' });
+
+        const sku = normSku(req.body?.sku);
+        if (!sku) return res.status(400).json({ ok: false, error: 'Informe o SKU.' });
+        if (sku.length > 120) {
+            return res.status(400).json({ ok: false, error: 'SKU muito longo (máximo 120 caracteres).' });
+        }
+
+        const valor = Number(String(req.body?.valorFaturadoUsd ?? '').replace(',', '.'));
+        /*
+         * Zero seria declarar remessa sem valor, que a alfandega trata como
+         * indicio de inexatidao. Negativo nao existe. O teto de 1.000.000 so
+         * barra erro de digitacao grosseiro.
+         */
+        if (!Number.isFinite(valor) || valor <= 0 || valor > 1000000) {
+            return res.status(400).json({
+                ok: false,
+                error: 'O valor de custo tem que ser maior que zero.',
+            });
+        }
+
+        const descricao = req.body?.descricao
+            ? String(req.body.descricao).trim().slice(0, 200)
+            : null;
+
+        const [linha, criado] = await db.FaturamentoSku.findOrCreate({
+            where: { cliente_id: clienteId, sku },
+            defaults: {
+                cliente_id: clienteId,
+                sku,
+                descricao,
+                valor_faturado_usd: valor,
+                ativo: true,
+            },
+        });
+
+        if (!criado) {
+            await linha.update({
+                valor_faturado_usd: valor,
+                ...(descricao ? { descricao } : {}),
+                ativo: true,
+            });
+        }
+
+        console.log('[IMPOSTO CHECKOUT][CLIENTE][SKU]', {
+            clienteId, sku, valor, acao: criado ? 'criado' : 'atualizado',
+        });
+
+        return res.json({
+            ok: true,
+            criado,
+            sku: {
+                id: linha.id,
+                sku: linha.sku,
+                descricao: linha.descricao,
+                valorFaturadoUsd: Number(linha.valor_faturado_usd),
+                ativo: linha.ativo === true,
+            },
+        });
+    } catch (err) {
+        console.error('[IMPOSTO CHECKOUT][CLIENTE] salvarMeuSku:', err);
+        return res.status(500).json({ ok: false, error: 'Falha ao salvar o valor de custo.' });
+    }
+}
+
+/**
+ * DELETE /api/imposto-checkout/meu/skus/:id
+ *
+ * O `cliente_id` entra no WHERE junto do id: sem isso, um id de outro cliente
+ * apagaria a linha dele.
+ */
+async function removerMeuSku(req, res) {
+    try {
+        const clienteId = Number(req.clienteId);
+        if (!clienteId) return res.status(401).json({ ok: false, error: 'Cliente não autenticado.' });
+
+        const id = Number(req.params.id);
+        if (!Number.isInteger(id)) return res.status(400).json({ ok: false, error: 'id inválido.' });
+
+        const apagadas = await db.FaturamentoSku.destroy({
+            where: { id, cliente_id: clienteId },
+        });
+
+        if (!apagadas) return res.status(404).json({ ok: false, error: 'SKU não encontrado.' });
+
+        console.log('[IMPOSTO CHECKOUT][CLIENTE][SKU][REMOVIDO]', { clienteId, id });
+        return res.json({ ok: true, removidos: apagadas });
+    } catch (err) {
+        console.error('[IMPOSTO CHECKOUT][CLIENTE] removerMeuSku:', err);
+        return res.status(500).json({ ok: false, error: 'Falha ao remover.' });
+    }
+}
+
+/**
+ * POST /api/imposto-checkout/meu/skus/importar  { csv, substituirTudo? }
+ *
+ * Mesmo leitor de planilha do admin, para a coluna aceita ser a mesma e o
+ * cliente poder exportar da Shopify e colar. Transacional: planilha meio
+ * aplicada deixa parte dos SKUs no valor novo e parte no velho, sem ninguém
+ * saber onde parou.
+ */
+async function importarMeusSkus(req, res) {
+    const t = await db.sequelize.transaction();
+    try {
+        const clienteId = Number(req.clienteId);
+        if (!clienteId) {
+            await t.rollback();
+            return res.status(401).json({ ok: false, error: 'Cliente não autenticado.' });
+        }
+
+        const csv = req.body?.csv;
+        if (!csv || typeof csv !== 'string') {
+            await t.rollback();
+            return res.status(400).json({ ok: false, error: 'Cole o conteúdo da planilha.' });
+        }
+
+        const { linhas, erros, colunasEncontradas } = lerPlanilha(csv);
+
+        if (!linhas.length) {
+            await t.rollback();
+            return res.status(400).json({
+                ok: false,
+                error: 'Nenhuma linha aproveitável.',
+                erros,
+                colunasEncontradas,
+            });
+        }
+
+        if (req.body?.substituirTudo === true) {
+            await db.FaturamentoSku.destroy({ where: { cliente_id: clienteId }, transaction: t });
+        }
+
+        let criados = 0;
+        let atualizados = 0;
+
+        for (const l of linhas) {
+            const [, novo] = await db.FaturamentoSku.findOrCreate({
+                where: { cliente_id: clienteId, sku: l.sku },
+                defaults: {
+                    cliente_id: clienteId,
+                    sku: l.sku,
+                    descricao: l.descricao,
+                    valor_faturado_usd: l.valor_faturado_usd,
+                    ativo: true,
+                },
+                transaction: t,
+            });
+
+            if (novo) {
+                criados++;
+            } else {
+                await db.FaturamentoSku.update(
+                    {
+                        valor_faturado_usd: l.valor_faturado_usd,
+                        ...(l.descricao ? { descricao: l.descricao } : {}),
+                        ativo: true,
+                    },
+                    { where: { cliente_id: clienteId, sku: l.sku }, transaction: t },
+                );
+                atualizados++;
+            }
+        }
+
+        await t.commit();
+
+        console.log('[IMPOSTO CHECKOUT][CLIENTE][SKU][IMPORTADO]', {
+            clienteId, criados, atualizados, recusadas: erros.length,
+        });
+
+        return res.json({
+            ok: true,
+            criados,
+            atualizados,
+            aceitas: linhas.length,
+            recusadas: erros.length,
+            erros,
+            colunasEncontradas,
+        });
+    } catch (err) {
+        await t.rollback().catch(() => {});
+        console.error('[IMPOSTO CHECKOUT][CLIENTE] importarMeusSkus:', err);
+        return res.status(500).json({ ok: false, error: 'Falha ao importar.' });
+    }
+}
+
+module.exports = {
+    meuConfig,
+    salvarMeuConfig,
+    previaDoCheckout,
+    listarMeusSkus,
+    salvarMeuSku,
+    removerMeuSku,
+    importarMeusSkus,
+};
