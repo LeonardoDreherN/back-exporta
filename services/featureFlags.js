@@ -1,30 +1,45 @@
 // services/featureFlags.js
-// Controle de liberação da feature de cobrança antecipada de impostos.
-// Nesta fatia tudo fica atrás de uma allowlist de e-mail (conta de teste),
-// para não tocar no fluxo dos clientes reais em produção.
+// Controle de liberação da feature de imposto do destino.
+//
+// SÃO DUAS COISAS, E DESDE 2026-12-14 ELAS SÃO SEPARADAS:
+//
+//   ESTIMAR .... calcular o imposto do destino e mostrar na cotação.
+//                Vale para TODA conta. Não custa nada ao cliente e é o que
+//                responde "quanto vou pagar de imposto", que é a pergunta que
+//                ele faz antes de despachar.
+//
+//   COBRAR ..... somar esse imposto ao boleto. Só para conta com COBRANÇA
+//                ANTECIPADA ligada no admin (`carteiraHabilitada`).
+//
+// Antes as duas andavam juntas, atrás da mesma allowlist: conta sem cobrança
+// antecipada não via imposto nenhum na cotação, nem estimado. O gate que
+// sobrou é só o da cobrança.
 
-function parseEmails(csv) {
-    return String(csv || '')
-        .split(',')
-        .map((s) => s.trim().toLowerCase())
-        .filter(Boolean);
+/**
+ * A ESTIMATIVA roda para todo mundo.
+ *
+ * Existe como função, e não como `true` espalhado pelo código, por dois
+ * motivos: o nome diz nos call sites que ali se decide ESTIMAR e não COBRAR
+ * (a confusão entre as duas é o bug caro deste módulo), e desligar tudo de
+ * uma vez, sem deploy, continua possível por env.
+ *
+ * IMPOSTOS_ESTIMATIVA=off desliga a estimativa em todas as contas. Serve para
+ * uma madrugada de saldo zerado na conta de IA, não para rotina.
+ */
+function impostosEstimativaHabilitada() {
+    return String(process.env.IMPOSTOS_ESTIMATIVA || '').trim().toLowerCase() !== 'off';
 }
 
 /**
- * Retorna true se o cliente teve a carteira ligada pelo admin ou está na
- * allowlist IMPOSTOS_BETA_EMAILS.
+ * Conta com COBRANÇA ANTECIPADA ligada no admin. É o único gate que sobrou, e
+ * é ele que decide se o imposto estimado entra no boleto.
  *
- * Ligar a carteira no admin liga a cobrança antecipada, e a cobrança é frete +
- * desembaraço + imposto: sem estimar aqui, a conta liberada pelo painel pagava
- * a remessa sem o imposto.
- * @param {{ emailPrincipal?: string, carteiraHabilitada?: boolean } | null | undefined} cliente
+ * A allowlist IMPOSTOS_BETA_EMAILS saiu: ela liberava a cobrança por e-mail,
+ * e cobrança se libera no admin, conta a conta, não por variável de ambiente.
+ * @param {{ carteiraHabilitada?: boolean } | null | undefined} cliente
  */
-function impostosBetaHabilitado(cliente) {
-    if (cliente?.carteiraHabilitada === true) return true;
-
-    const email = String(cliente?.emailPrincipal || '').trim().toLowerCase();
-    if (!email) return false;
-    return parseEmails(process.env.IMPOSTOS_BETA_EMAILS).includes(email);
+function cobrancaAntecipadaHabilitada(cliente) {
+    return cliente?.carteiraHabilitada === true;
 }
 
 /**
@@ -37,13 +52,18 @@ function impostosBetaHabilitado(cliente) {
  * tela mas ficava fora do campo que a cobrança usa, então o boleto saía só com
  * frete + desembaraço.
  *
- * Conta com a carteira ligada pelo admin continua sempre 'enforce'. Para
- * voltar a conferir sem cobrar, sem novo deploy: IMPOSTOS_MODO=shadow.
+ * SEM cobrança antecipada o modo é SEMPRE 'shadow': desde 2026-12-14 a
+ * estimativa roda para toda conta, e o padrão antigo ('enforce' por env, para
+ * qualquer um) passaria a somar imposto no boleto de quem nunca combinou isso
+ * — o oposto do que a abertura da estimativa quer dizer.
+ *
+ * Com cobrança antecipada ligada no admin, 'enforce'. Para conferir sem cobrar,
+ * sem novo deploy: IMPOSTOS_MODO=shadow, que vale para todas.
  * @param {{ carteiraHabilitada?: boolean } | null | undefined} [cliente]
  * @returns {'shadow' | 'enforce'}
  */
 function impostosModo(cliente) {
-    if (cliente?.carteiraHabilitada === true) return 'enforce';
+    if (!cobrancaAntecipadaHabilitada(cliente)) return 'shadow';
 
     const m = String(process.env.IMPOSTOS_MODO || 'enforce').trim().toLowerCase();
     return m === 'shadow' ? 'shadow' : 'enforce';
@@ -97,7 +117,8 @@ function impostosColchaoCambioPct() {
 }
 
 module.exports = {
-    impostosBetaHabilitado,
+    impostosEstimativaHabilitada,
+    cobrancaAntecipadaHabilitada,
     impostosModo,
     impostosMargemPct,
     impostosMargemPorConfianca,

@@ -22,7 +22,7 @@ const { registrarEstimativaDaCotacao } = require('../services/landedCost');
 const { valorConversao } = require('../utils/dolar');
 const { desembaracoUsd } = require('../services/taxasTransportadora');
 const { composicaoCotacao, situacaoPagamento, chaveDebito, chaveEstorno } = require('../services/cobrancaCotacao');
-const { impostosBetaHabilitado } = require('../services/featureFlags');
+const { impostosEstimativaHabilitada, impostosModo } = require('../services/featureFlags');
 const carteira = require('../services/carteira');
 
 const supabase = createClient(
@@ -2066,8 +2066,13 @@ async function reestimarImposto(req, res) {
 
         const r = await registrarEstimativaDaCotacao({ cotacao: cot, db });
 
-        if (r?.ok === false && r.motivo === 'fora_da_allowlist') {
-            return res.status(403).json({ ok: false, error: 'Imposto não habilitado nesta conta.' });
+        // Nao ha mais gate por conta: o unico jeito de a estimativa nao rodar
+        // e alguem ter desligado para TODAS por env (IMPOSTOS_ESTIMATIVA=off).
+        if (r?.ok === false && r.motivo === 'estimativa_desligada') {
+            return res.status(503).json({
+                ok: false,
+                error: 'A estimativa de imposto está temporariamente desligada.',
+            });
         }
         if (r?.ok === false && ['pedido_sem_itens', 'sem_pais_destino'].includes(r.motivo)) {
             return res.status(422).json({
@@ -2104,10 +2109,11 @@ async function getCobranca(req, res) {
         const composicao = await composicaoCotacao(cot);
         const dono = await Cliente.findByPk(cot.cliente_id);
 
-        // Fora das allowlists a estimativa nem comeca e a cobranca nao trava
-        // nada. Sem dizer isso, a tela ficava em "calculando..." para sempre
-        // esperando algo que nunca ia rodar.
-        const imposto_habilitado = impostosBetaHabilitado(dono);
+        // A estimativa roda para toda conta; so a cobranca depende do admin.
+        // Este campo diz a tela que o numero VAI chegar — se a estimativa
+        // estiver desligada por env, ela nao fica em "calculando..." para
+        // sempre esperando algo que nunca vai rodar.
+        const imposto_habilitado = impostosEstimativaHabilitada();
         const cobranca_habilitada = carteira.carteiraHabilitada(dono);
 
         const pagamento = cobranca_habilitada
@@ -2171,7 +2177,7 @@ async function pagarComSaldo(req, res) {
         // frete + desembaraco, e o imposto nunca mais entrava (o debito e
         // unico por cotacao).
         const dono = await Cliente.findByPk(cot.cliente_id);
-        if (impostosBetaHabilitado(dono) && !cot.imposto_estimativa_id && cot.impostos_valor_brl == null) {
+        if (impostosModo(dono) === 'enforce' && !cot.imposto_estimativa_id && cot.impostos_valor_brl == null) {
             return res.status(409).json({
                 ok: false,
                 aguardando_imposto: true,
@@ -2238,7 +2244,7 @@ async function criarPagamento(req, res) {
             return res.json({ ok: true, ja_pago: true, situacao: jaPago });
         }
 
-        if (impostosBetaHabilitado(dono) && !cot.imposto_estimativa_id && cot.impostos_valor_brl == null) {
+        if (impostosModo(dono) === 'enforce' && !cot.imposto_estimativa_id && cot.impostos_valor_brl == null) {
             return res.status(409).json({
                 ok: false,
                 aguardando_imposto: true,

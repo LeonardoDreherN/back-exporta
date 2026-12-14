@@ -1,7 +1,7 @@
 const { Op } = require("sequelize");
 const db = require("../models/index.js");
 const Cotacao = db.Cotacao;
-const { impostosBetaHabilitado } = require("../services/featureFlags.js");
+const { cobrancaAntecipadaHabilitada } = require("../services/featureFlags.js");
 const { composicaoCotacao } = require("../services/cobrancaCotacao.js");
 const axios = require("axios");
 
@@ -268,7 +268,7 @@ const gerarBoleto = async (req, res) => {
 
 /**
  * Gera UM boleto Asaas para UMA cotação, somando frete + imposto estimado.
- * Feature beta — só para contas na allowlist IMPOSTOS_BETA_EMAILS.
+ * Só para contas com cobrança antecipada ligada no admin.
  * Devolve o detalhamento completo para conferência ("veio certo?").
  * POST /boletos/cotacao/:id  body: { dueDate: "YYYY-MM-DD" }
  */
@@ -294,9 +294,15 @@ const gerarBoletoCotacao = async (req, res) => {
         const cliente = await db.Cliente.findByPk(clienteId, { transaction: t });
         if (!cliente) { await t.rollback(); return res.status(404).json({ ok: false, error: "Cliente não encontrado" }); }
 
-        if (!impostosBetaHabilitado(cliente)) {
+        // Este boleto cobra frete + desembaraço + imposto, então exige
+        // COBRANÇA ANTECIPADA ligada no admin. A estimativa, essa sim, roda
+        // para toda conta — mas estimar não é cobrar.
+        if (!cobrancaAntecipadaHabilitada(cliente)) {
             await t.rollback();
-            return res.status(403).json({ ok: false, error: "Feature não habilitada para esta conta." });
+            return res.status(403).json({
+                ok: false,
+                error: "Cobrança antecipada não está habilitada para esta conta.",
+            });
         }
 
         // Cotação marcada como GERADO já foi cobrada — no boleto em lote ou num

@@ -18,7 +18,7 @@ const {
     impostosMargemPorConfianca,
     impostosColchaoCambioPct,
     impostosModo,
-    impostosBetaHabilitado,
+    impostosEstimativaHabilitada,
 } = require('../featureFlags');
 
 function round2(n) {
@@ -398,7 +398,18 @@ async function registrarEstimativaDaCotacao({ cotacao, db }) {
         if (cotacao.imposto_estimativa_id) return { ok: false, motivo: 'ja_estimado' };
 
         const cliente = await db.Cliente.findByPk(cotacao.cliente_id);
-        if (!impostosBetaHabilitado(cliente)) return { ok: false, motivo: 'fora_da_allowlist' };
+
+        /*
+         * Estimar vale para TODA conta desde 2026-12-14. O que depende do
+         * admin e a COBRANCA (`impostosModo`, mais abaixo): sem cobranca
+         * antecipada a estimativa e gravada e aparece na cotacao, mas nao
+         * entra no boleto.
+         *
+         * O gate por conta que havia aqui fazia a conta sem cobranca
+         * antecipada nao ver imposto nenhum — nem estimado —, e "quanto vou
+         * pagar de imposto" e a pergunta que ela faz antes de despachar.
+         */
+        if (!impostosEstimativaHabilitada()) return { ok: false, motivo: 'estimativa_desligada' };
 
         const pedido = cotacao.pedido && typeof cotacao.pedido === 'object' ? cotacao.pedido : {};
         const { commodities, moeda } = commoditiesDoPedido(pedido);
