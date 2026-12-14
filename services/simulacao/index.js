@@ -434,7 +434,7 @@ function montarEnderecosFedex({ origem, destino }) {
  *
  * Sem regime aprovado nao inventa numero: devolve indisponivel com o motivo.
  */
-async function estimarImpostosSimulacao({ destino, valor, moeda, descricao, ncm }) {
+async function estimarImpostosSimulacao({ destino, valor, moeda, descricao, ncm, freteUsd = 0 }) {
     const regime = await obterRegimeAprovado({ paisDestino: destino, db });
 
     if (!regime) {
@@ -493,7 +493,7 @@ async function estimarImpostosSimulacao({ destino, valor, moeda, descricao, ncm 
         ...(moedasDoRegime.size ? await cotacoesParaUsd([...moedasDoRegime]) : {}),
     };
 
-    const direto = calcularPeloRegime({ regime, valorUsd, cotacoes, ncm });
+    const direto = calcularPeloRegime({ regime, valorUsd, freteUsd, cotacoes, ncm });
     if (direto) {
         const margemDireta = impostosMargemPorConfianca(regime.confianca);
         const colchaoDireto = impostosColchaoCambioPct();
@@ -519,12 +519,13 @@ async function estimarImpostosSimulacao({ destino, valor, moeda, descricao, ncm 
             bruto_brl: round2(brutoDireto * fx),
 
             confianca: regime.confianca,
-            // O frete ainda nao entra na base: a estimativa roda em paralelo
-            // com as cotacoes e nao sabe o frete quando calcula. Onde o imposto
-            // sobre consumo incide sobre CIF, isso deixa a conta curta pela
-            // aliquota aplicada ao frete (em Cingapura, 9% dele).
+            // Na EXPORTACAO o frete ainda nao entra na base: a estimativa roda
+            // em paralelo com as cotacoes e nao sabe o frete quando calcula.
+            // Onde o imposto sobre consumo incide sobre CIF, isso deixa a conta
+            // curta pela aliquota aplicada ao frete (em Cingapura, 9% dele).
+            // Na IMPORTACAO o frete chega aqui: ver a chamada em `simular`.
             observacoes: 'Calculado direto do regime apurado: as aliquotas deste destino nao dependem do NCM do item. '
-                + 'Base sem o frete.',
+                + (freteUsd > 0 ? `Base com o frete de US$ ${freteUsd}.` : 'Base sem o frete.'),
 
             margem_pct: margemDireta,
             colchao_cambio_pct: colchaoDireto,
@@ -697,7 +698,16 @@ async function simular(entrada = {}) {
             ? Promise.reject(new Error('UPS nao cota importacao nesta conta'))
             : cotarUps(montarPayloadUps({ origem, destino, volumes })),
         fedexRates({ shipper, recipient, packages: packagesFedex, commodities, currency: moeda }),
-        estimarImpostosSimulacao({ destino: destino.code, valor, moeda, descricao, ncm }),
+        /*
+         * Na importacao o imposto NAO pode ser calculado aqui: o Imposto de
+         * Importacao brasileiro incide sobre o valor aduaneiro, que inclui o
+         * frete, e neste ponto o frete ainda nao voltou. Numa remessa de
+         * US$ 500 com US$ 300 de frete, ignorar o frete tira 38% do imposto.
+         * Entao na importacao ele e calculado depois, ja com o frete em maos.
+         */
+        importacao
+            ? Promise.resolve(null)
+            : estimarImpostosSimulacao({ destino: destino.code, valor, moeda, descricao, ncm }),
     ]);
 
     const fretes = [];
@@ -747,8 +757,34 @@ async function simular(entrada = {}) {
     }
 
     let impostos = { disponivel: false, is_estimate: true };
-    if (impostoResult.status === 'fulfilled') {
-        impostos = impostoResult.value;
+
+    /*
+     * Importacao: agora o frete existe, entao da para calcular o imposto sobre
+     * a base que a alfandega brasileira usa de verdade. So a FedEx cota este
+     * sentido, entao na pratica ha um frete so e o numero e exato; se um dia
+     * houver mais de uma transportadora, vale o menor frete, que e o que a
+     * tela destaca.
+     */
+    let resultadoImposto = impostoResult;
+    if (importacao) {
+        const freteUsdBase = fretes
+            .filter((f) => f.moeda === 'USD' && Number.isFinite(Number(f.total)))
+            .reduce((min, f) => (min === null ? Number(f.total) : Math.min(min, Number(f.total))), null);
+
+        [resultadoImposto] = await Promise.allSettled([
+            estimarImpostosSimulacao({
+                destino: destino.code,
+                valor,
+                moeda,
+                descricao,
+                ncm,
+                freteUsd: freteUsdBase ?? 0,
+            }),
+        ]);
+    }
+
+    if (resultadoImposto.status === 'fulfilled' && resultadoImposto.value) {
+        impostos = resultadoImposto.value;
         // Indisponivel tem motivo, e o motivo vira aviso: antes o simulador
         // mostrava R$ 0,00 quando na verdade nao sabia, o que e pior que nao
         // mostrar nada.
@@ -759,8 +795,8 @@ async function simular(entrada = {}) {
                 'A alfandega do destino nao apontou imposto para este valor declarado (possivel de minimis).'
             );
         }
-    } else {
-        console.error('[SIMULACAO][IMPOSTO]', impostoResult.reason?.message);
+    } else if (resultadoImposto.status === 'rejected') {
+        console.error('[SIMULACAO][IMPOSTO]', resultadoImposto.reason?.message);
         avisos.push('Nao foi possivel estimar os impostos do destino agora.');
     }
 

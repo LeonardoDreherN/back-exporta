@@ -155,6 +155,8 @@ function calcularPeloRegime({ regime, valorUsd, freteUsd = 0, cotacoes = {}, ncm
 
     const aplicadas = [];
     let aliquotaImportacao = 0;
+    // Medidas cuja base inclui o frete, somadas a parte: ver abaixo.
+    let aliquotaImportacaoCif = 0;
     let taxasFixas = 0;
 
     for (const m of medidas) {
@@ -175,14 +177,28 @@ function calcularPeloRegime({ regime, valorUsd, freteUsd = 0, cotacoes = {}, ncm
         if (tipo === 'imposto_consumo') continue;   // tratado abaixo, uma vez so
         if (pct <= 0) continue;
 
-        aliquotaImportacao += pct;
+        /*
+         * Base do direito: por padrao so a mercadoria. Ha pais que tributa o
+         * VALOR ADUANEIRO, isto e, bens mais frete e seguro — o Brasil cobra
+         * os 60% do RTS assim. Numa remessa courier o frete costuma pesar
+         * tanto quanto a carga, entao calcular so sobre os bens deixaria o
+         * imposto curto em quase metade.
+         *
+         * So muda de base a medida que declarar `base_inclui_frete: true`.
+         * Sem a marca, nada muda para os regimes ja cadastrados.
+         */
+        if (m.base_inclui_frete === true) aliquotaImportacaoCif += pct;
+        else aliquotaImportacao += pct;
         aplicadas.push({ medida: m.medida, aliquota_pct: pct });
     }
 
     const ic = regime.imposto_consumo || {};
     const aliquotaConsumo = ic.incide_na_importacao ? (Number(ic.aliquota_pct) || 0) : 0;
 
-    const impImportacao = r2(valor * (aliquotaImportacao / 100));
+    const impImportacao = r2(
+        valor * (aliquotaImportacao / 100)
+        + (valor + frete) * (aliquotaImportacaoCif / 100)
+    );
 
     /*
      * Base do imposto sobre consumo: a maioria dos destinos tributa CIF mais o
@@ -200,7 +216,22 @@ function calcularPeloRegime({ regime, valorUsd, freteUsd = 0, cotacoes = {}, ncm
      * todas as letras, `imposto_consumo.base_inclui_frete: false`.
      */
     const freteNaBase = ic.base_inclui_frete === false ? 0 : frete;
-    const baseConsumo = valor + freteNaBase + impImportacao + taxasFixas;
+    /*
+     * Calculo "por dentro": ha imposto sobre consumo que entra na PROPRIA
+     * base. O ICMS brasileiro e assim — a Receita Federal publica a formula
+     * base = (bens + frete + seguro + II) / (1 - aliquota) e cobra a aliquota
+     * sobre esse resultado. A 17%, isso da 20,48% efetivos sobre a base sem
+     * imposto: calcular por fora deixaria um quinto do ICMS para quem
+     * adiantou a cobranca pagar.
+     *
+     * So entra assim o regime que declarar `imposto_consumo.por_dentro: true`.
+     * VAT e GST dos outros destinos sao por fora e seguem como estao.
+     */
+    const baseSemConsumo = valor + freteNaBase + impImportacao + taxasFixas;
+    const porDentro = ic.por_dentro === true && aliquotaConsumo > 0 && aliquotaConsumo < 100;
+    const baseConsumo = porDentro
+        ? baseSemConsumo / (1 - aliquotaConsumo / 100)
+        : baseSemConsumo;
     const impConsumo = r2(baseConsumo * (aliquotaConsumo / 100));
 
     if (aliquotaConsumo > 0) {
@@ -212,7 +243,7 @@ function calcularPeloRegime({ regime, valorUsd, freteUsd = 0, cotacoes = {}, ncm
         imposto_consumo_usd: impConsumo,
         taxas_fixas_usd: r2(taxasFixas),
         total_usd: r2(impImportacao + impConsumo + taxasFixas),
-        aliquota_importacao_pct: aliquotaImportacao,
+        aliquota_importacao_pct: aliquotaImportacao + aliquotaImportacaoCif,
         aliquota_consumo_pct: aliquotaConsumo,
         medidas_aplicadas: aplicadas,
         determinado_por: 'regime',
