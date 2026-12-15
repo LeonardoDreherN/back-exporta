@@ -1175,9 +1175,36 @@ module.exports = {
             const recipientOverride = req.body?.recipient || req.body?.destinatario || null;
             const shipper = mapEnderecoToFedexParty(shipperOverride, mapClienteToFedexShipper(cliente));
             const recipient = mapEnderecoToFedexParty(recipientOverride, mapPedidoToFedexRecipient(pedido));
-            const soldTo = (cliente.nomeIOR || cliente.enderecoIOR)
+            let soldTo = (cliente.nomeIOR || cliente.enderecoIOR)
                 ? mapClienteToFedexShipperIOR(cliente)
                 : shipper;
+
+            // Importação (remetente fora, destino Brasil). O mapeamento acima
+            // foi feito para exportação: punha o CNPJ do cliente no remetente
+            // estrangeiro e mandava o destinatário com documento vazio, que a
+            // FedEx recusa com TAXIDNBR.CNPJCPF.INVALID — no Brasil ela exige
+            // CPF/CNPJ de quem recebe. Quem importa é o cliente Intrex, então
+            // o documento dele vai no destinatário e ele é o importador.
+            const paisRemetente = String(shipper?.address?.countryCode || '').toUpperCase();
+            const paisDestino = String(recipient?.address?.countryCode || '').toUpperCase();
+            if (paisDestino === 'BR' && paisRemetente && paisRemetente !== 'BR') {
+                const docInformado = (p) => firstNonEmpty(
+                    p?.cnpjOuTaxId, p?.taxId, p?.tax_id, p?.cnpjCpf, p?.cnpj, p?.cpf
+                );
+                if (!docInformado(shipperOverride)) shipper.tins = undefined;
+
+                const docDestino = String(
+                    docInformado(recipientOverride) || cliente.cnpj || ''
+                ).replace(/\D/g, '');
+                recipient.tins = docDestino
+                    ? [{
+                        tinType: docDestino.length === 11 ? 'PERSONAL_NATIONAL' : 'BUSINESS_NATIONAL',
+                        number: docDestino,
+                    }]
+                    : undefined;
+
+                soldTo = recipient;
+            }
             const termsOfSale =
                 req.body?.triangulacao ||
                 req.body?.termsOfSale ||
