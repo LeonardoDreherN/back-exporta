@@ -24,6 +24,8 @@ const { desembaracoUsd } = require('../services/taxasTransportadora');
 const { composicaoCotacao, situacaoPagamento, chaveDebito, chaveEstorno } = require('../services/cobrancaCotacao');
 const { impostosEstimativaHabilitada, impostosModo } = require('../services/featureFlags');
 const carteira = require('../services/carteira');
+const { cancelShipment: cancelShipmentFedex } = require('../services/fedex/cancelFedex');
+const { voidShipment: voidShipmentUps } = require('../services/ups/cancel');
 
 const supabase = createClient(
     process.env.SUPABASE_URL,
@@ -1792,6 +1794,86 @@ async function deleteCotacao(req, res) {
 
         const pedidoRef = cot.pedido_ref;
 
+        /*
+         * Cancela a etiqueta na transportadora ANTES de mexer em dinheiro.
+         *
+         * Ate 2026-12-16 o cancelamento era so nosso: estornava e apagava a
+         * linha, e a etiqueta emitida seguia valida na FedEx/UPS — dava para
+         * despachar o pacote depois de ter o dinheiro de volta. A tela so
+         * avisava.
+         *
+         * Regra de falha (decidida em 2026-12-16): se o envio ainda esta em
+         * CRIADO, a etiqueta nao rodou e o cancelamento na transportadora TEM
+         * que funcionar — se recusar, nao cancelamos nada e devolvemos 409,
+         * senao volta a existir o buraco de estornar com etiqueta viva. Se o
+         * pacote ja entrou na rede (coletado, em transito, entregue...), nao
+         * ha mais o que cancelar la: seguimos com o cancelamento aqui e
+         * devolvemos o motivo, para a tela dizer que a etiqueta continua
+         * valida.
+         */
+        const STATUS_ETIQUETA_JA_RODOU = new Set([
+            'COLETADO',
+            'EM_TRANSITO',
+            'SAIU_PARA_ENTREGA',
+            'ENTREGUE',
+            'EXCECAO',
+            'RETORNADO',
+        ]);
+
+        // null = nao havia etiqueta para cancelar.
+        let etiqueta_cancelada = null;
+        let etiqueta_cancelada_erro = null;
+
+        if (cot.tracking_number) {
+            const carrierUp = String(cot.carrier || '').toUpperCase();
+            const jaRodou = STATUS_ETIQUETA_JA_RODOU.has(String(cot.status_norm || '').toUpperCase());
+
+            try {
+                if (carrierUp === 'FEDEX') {
+                    await cancelShipmentFedex({
+                        trackingNumber: cot.tracking_number,
+                        senderCountryCode: cot.pais_remetente || 'BR',
+                    });
+                    etiqueta_cancelada = true;
+                } else if (carrierUp === 'UPS') {
+                    await voidShipmentUps(cot.tracking_number);
+                    etiqueta_cancelada = true;
+                } else {
+                    // Nao bloqueia: sem integracao de cancelamento nao adianta
+                    // prender o cliente — so registra que a etiqueta ficou viva.
+                    etiqueta_cancelada = false;
+                    etiqueta_cancelada_erro = `Transportadora ${carrierUp || 'desconhecida'} sem cancelamento de etiqueta integrado.`;
+                    console.warn('[COTACAO/CANCELAR] carrier sem cancel', {
+                        cotacaoId: cot.id,
+                        carrier: cot.carrier,
+                    });
+                }
+            } catch (errCancel) {
+                console.error('[COTACAO/CANCELAR] etiqueta nao cancelou na transportadora', {
+                    cotacaoId: cot.id,
+                    carrier: carrierUp,
+                    tracking: cot.tracking_number,
+                    status_norm: cot.status_norm,
+                    jaRodou,
+                    status: errCancel?.status,
+                    err: errCancel?.message,
+                    upstream: errCancel?.upstream,
+                });
+
+                if (!jaRodou) {
+                    return res.status(409).json({
+                        ok: false,
+                        cancelada: false,
+                        etiqueta_cancelada: false,
+                        error: `Não foi possível cancelar a etiqueta na ${carrierUp}: ${errCancel?.message || 'erro desconhecido'}. A cotação não foi cancelada — tente de novo.`,
+                    });
+                }
+
+                etiqueta_cancelada = false;
+                etiqueta_cancelada_erro = errCancel?.message || 'A transportadora recusou o cancelamento da etiqueta.';
+            }
+        }
+
         // Estorno: o que foi pago volta como saldo na carteira, tanto para
         // quem pagou com saldo quanto para quem pagou boleto — decisão de
         // 2026-10-23, para nao ter devolucao de dinheiro por fora.
@@ -1829,10 +1911,10 @@ async function deleteCotacao(req, res) {
          * da carteira acima, com o pedido_ref na descricao. O livro e
          * imutavel e sobrevive a esta linha.
          *
-         * ATENCAO: nao cancela a etiqueta na transportadora. Nao existe Cancel
-         * Shipment (FedEx) nem Void Shipment (UPS) no sistema, entao a
-         * etiqueta emitida continua valida e pode ser despachada mesmo depois
-         * do estorno. A tela avisa quem cancela.
+         * A etiqueta na transportadora ja foi cancelada la em cima (Cancel
+         * Shipment na FedEx, Void Shipment na UPS). So chega aqui sem cancelar
+         * quando o pacote ja estava na rede da transportadora — nesse caso
+         * `etiqueta_cancelada` volta false na resposta e a tela avisa.
          */
         await cot.destroy();
 
@@ -1848,6 +1930,10 @@ async function deleteCotacao(req, res) {
             deleted: true,
             estorno_centavos,
             forma_pagamento: pagamento.forma ?? null,
+            // true = etiqueta invalidada na transportadora; false = continua
+            // valida (veja o motivo); null = nao havia etiqueta emitida.
+            etiqueta_cancelada,
+            etiqueta_cancelada_erro,
         });
     } catch (err) {
         console.error('deleteCotacao error:', err);

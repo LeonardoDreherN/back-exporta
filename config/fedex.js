@@ -7,6 +7,8 @@ module.exports = {
     oauth: `${base}/oauth/token`,
     rateQuotes: `${base}/rate/v1/rates/quotes`,
     ship: `${base}/ship/v1/shipments`,
+    // Cancel Shipment: PUT, nao DELETE. O tracking vai no corpo.
+    shipCancel: `${base}/ship/v1/shipments/cancel`,
     pickup: `${base}/pickup/v1/pickups`,
     clientId: process.env.FEDEX_KEY,
     clientSecret: process.env.FEDEX_KEY_SECRET,
