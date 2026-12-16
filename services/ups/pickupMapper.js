@@ -77,7 +77,12 @@ function buildUpsPickupPayload(data) {
                 City: data.city,
                 StateProvince: data.stateCode,
                 Urbanization: data.neighborhood || '',
-                PostalCode: onlyDigits(data.postalCode),
+                // Coleta fora do Brasil (importação): código postal com letras,
+                // como Canadá (M5H2N2) e Reino Unido (EC1A1BB), não pode virar
+                // só dígitos. Mesma regra do cleanPostal da FedEx.
+                PostalCode: countryCode === 'BR'
+                    ? onlyDigits(data.postalCode)
+                    : String(data.postalCode || '').trim().toUpperCase().replace(/\s+/g, ''),
                 CountryCode: countryCode,
                 ResidentialIndicator: String(data.residentialIndicator || 'N'),
                 PickupPoint: data.pickupPoint || '',
